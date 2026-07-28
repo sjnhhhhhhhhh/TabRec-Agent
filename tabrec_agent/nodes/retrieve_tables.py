@@ -3,14 +3,49 @@ from tabrec_agent.state import AgentState
 
 
 def retrieve_tables(state: AgentState) -> dict:
-    # TODO(A): Replace this mock with vector/keyword retrieval over table index.
+    input_payload = state["input"]
+    if input_payload.oracle_workbook_paths:
+        from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
+
+        result = MiMoRAGAdapter().load_oracle_workbooks(
+            input_payload.user_query,
+            input_payload.oracle_workbook_paths,
+            max_tables=max(input_payload.top_k, 8),
+        )
+        return {
+            "retrieval_hits": result.hits,
+            "retrieved_table_cards": result.cards,
+            "retrieved_tables": result.tables,
+        }
+    if input_payload.index_name.startswith("mock"):
+        return _mock_retrieval("mock index requested")
+
+    try:
+        from tabrec_agent.integrations.mimo_rag import search_mimo_rag
+
+        result = search_mimo_rag(input_payload.user_query, top_k=input_payload.top_k)
+        if result.hits:
+            return {
+                "retrieval_hits": result.hits,
+                "retrieved_table_cards": result.cards,
+                "retrieved_tables": result.tables,
+            }
+    except Exception as error:  # noqa: BLE001
+        fallback_reason = f"V2 RAG adapter failed, using mock retrieval: {error}"
+    else:
+        fallback_reason = "V2 RAG adapter found no hit, using mock retrieval."
+
+    return _mock_retrieval(fallback_reason)
+
+
+def _mock_retrieval(reason: str) -> dict:
     table_id = "table_revenue_001"
     return {
         "retrieval_hits": [
             RetrievalHit(
                 table_id=table_id,
                 score=0.92,
-                reason="mock hit: query mentions revenue growth",
+                reason=reason,
             )
         ],
         "retrieved_table_cards": [

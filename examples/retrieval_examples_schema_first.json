@@ -1,0 +1,284 @@
+{
+  "result_type": "schema-first current-version retrieval examples",
+  "index": {
+    "workbooks": 501,
+    "chunks": 4911
+  },
+  "evaluation_summary_for_examples": {
+    "Recall@1": 0.6666666666666666,
+    "Recall@3": 0.6666666666666666,
+    "Recall@5": 1.0,
+    "MRR": 0.75
+  },
+  "examples": [
+    {
+      "sample_index": 0,
+      "query": "哪个子目的综合单价最高？",
+      "gold_workbooks": [
+        "生产制造 表格 (594).xlsx"
+      ],
+      "gold_rank": 1,
+      "returned_workbooks": [
+        {
+          "workbook_name": "生产制造 表格 (594).xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\生产制造 表格 (594).xlsx",
+          "score": 0.706081,
+          "sheets": [
+            {
+              "sheet_name": "Sheet79",
+              "score": 0.706081,
+              "row_chunks": [
+                {
+                  "row_start": 5,
+                  "row_end": 24,
+                  "score": 0.706081
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "建筑工程清单报价表（全套自动计算）1.xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\建筑工程清单报价表（全套自动计算）1.xlsx",
+          "score": 0.562176,
+          "sheets": [
+            {
+              "sheet_name": "报价总说明 ",
+              "score": 0.555684,
+              "row_chunks": [
+                {
+                  "row_start": 39,
+                  "row_end": 64,
+                  "score": 0.555684
+                },
+                {
+                  "row_start": 13,
+                  "row_end": 44,
+                  "score": 0.324587
+                }
+              ]
+            },
+            {
+              "sheet_name": "附件1-零星工程报价",
+              "score": 0.154339,
+              "row_chunks": [
+                {
+                  "row_start": 29,
+                  "row_end": 59,
+                  "score": 0.154339
+                },
+                {
+                  "row_start": 3,
+                  "row_end": 34,
+                  "score": 0.045645
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "工程项目单价构成分析表.xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\工程项目单价构成分析表.xlsx",
+          "score": 0.093377,
+          "sheets": [
+            {
+              "sheet_name": "工程项目单价构成分析表",
+              "score": 0.091712,
+              "row_chunks": [
+                {
+                  "row_start": 57,
+                  "row_end": 88,
+                  "score": 0.091712
+                },
+                {
+                  "row_start": 109,
+                  "row_end": 140,
+                  "score": 0.08327
+                },
+                {
+                  "row_start": 83,
+                  "row_end": 114,
+                  "score": 0.08038
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "sample_index": 1,
+      "query": "序号为5的项目，人工费和材料费的总和是多少？",
+      "gold_workbooks": [
+        "生产制造 表格 (594).xlsx"
+      ],
+      "gold_rank": 1,
+      "returned_workbooks": [
+        {
+          "workbook_name": "生产制造 表格 (594).xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\生产制造 表格 (594).xlsx",
+          "score": 0.964104,
+          "sheets": [
+            {
+              "sheet_name": "Sheet79",
+              "score": 0.964104,
+              "row_chunks": [
+                {
+                  "row_start": 5,
+                  "row_end": 24,
+                  "score": 0.964104
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "1216 (2).xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\1216 (2).xlsx",
+          "score": 0.9519,
+          "sheets": [
+            {
+              "sheet_name": "Sheet1",
+              "score": 0.933509,
+              "row_chunks": [
+                {
+                  "row_start": 56,
+                  "row_end": 80,
+                  "score": 0.933509
+                },
+                {
+                  "row_start": 4,
+                  "row_end": 35,
+                  "score": 0.919568
+                },
+                {
+                  "row_start": 30,
+                  "row_end": 61,
+                  "score": 0.912751
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "1706967909341.xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\1706967909341.xlsx",
+          "score": 0.927861,
+          "sheets": [
+            {
+              "sheet_name": "Sheet0",
+              "score": 0.927282,
+              "row_chunks": [
+                {
+                  "row_start": 5,
+                  "row_end": 18,
+                  "score": 0.927282
+                }
+              ]
+            },
+            {
+              "sheet_name": "简化表",
+              "score": 0.02894,
+              "row_chunks": [
+                {
+                  "row_start": 2,
+                  "row_end": 14,
+                  "score": 0.02894
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "sample_index": 2,
+      "query": "请问序号为4的项目编码是什么？",
+      "gold_workbooks": [
+        "生产制造 表格 (594).xlsx"
+      ],
+      "gold_rank": null,
+      "returned_workbooks": [
+        {
+          "workbook_name": "分部分项 清单.xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\分部分项 清单.xlsx",
+          "score": 0.834039,
+          "sheets": [
+            {
+              "sheet_name": "Sheet1",
+              "score": 0.820158,
+              "row_chunks": [
+                {
+                  "row_start": 2,
+                  "row_end": 33,
+                  "score": 0.820158
+                },
+                {
+                  "row_start": 28,
+                  "row_end": 54,
+                  "score": 0.694054
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "3ListofStandards.xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\english\\spreadsheet\\3ListofStandards.xlsx",
+          "score": 0.799441,
+          "sheets": [
+            {
+              "sheet_name": "Bid List 3",
+              "score": 0.785875,
+              "row_chunks": [
+                {
+                  "row_start": 4,
+                  "row_end": 35,
+                  "score": 0.785875
+                },
+                {
+                  "row_start": 56,
+                  "row_end": 67,
+                  "score": 0.678323
+                },
+                {
+                  "row_start": 30,
+                  "row_end": 61,
+                  "score": 0.669634
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "workbook_name": "1216 (2).xlsx",
+          "workbook_path": "C:\\Users\\lihao62\\Desktop\\MiMoTable-main\\MiMoTable-main\\data\\chinese\\spreadsheet\\1216 (2).xlsx",
+          "score": 0.779772,
+          "sheets": [
+            {
+              "sheet_name": "Sheet1",
+              "score": 0.766637,
+              "row_chunks": [
+                {
+                  "row_start": 56,
+                  "row_end": 80,
+                  "score": 0.766637
+                },
+                {
+                  "row_start": 30,
+                  "row_end": 61,
+                  "score": 0.656731
+                },
+                {
+                  "row_start": 4,
+                  "row_end": 35,
+                  "score": 0.543201
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

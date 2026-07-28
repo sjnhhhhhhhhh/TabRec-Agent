@@ -1,0 +1,624 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from pydantic import BaseModel
+
+from tabrec_agent.runtime import execute_agent as _execute_agent
+from tabrec_agent.schemas import InputPayload
+
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+
+class TabRecHandler(BaseHTTPRequestHandler):
+    server_version = "TabRecAgent/0.1"
+
+    def do_GET(self) -> None:
+        if self.path == "/api/health":
+            try:
+                from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
+                from tabrec_agent.integrations.qwen_planner import planner_available
+                from tabrec_agent.schemas import MainAgentConfig
+
+                rag_available = MiMoRAGAdapter().available
+                planner_config = MainAgentConfig()
+                qwen_available = planner_available(planner_config)
+            except Exception:  # noqa: BLE001
+                rag_available = False
+                qwen_available = False
+            self._send_json(
+                {
+                    "status": "ok",
+                    "retrieval": "available" if rag_available else "missing_index",
+                    "llm": "qwen-plus" if qwen_available else "rule_fallback",
+                    "planner_provider": "dashscope" if qwen_available else "rule",
+                    "agent_graph": "langgraph_react",
+                    "backend_version": "tabrec_v2",
+                    "rag_root": str(MiMoRAGAdapter().root) if rag_available else "",
+                    "rag_mode": os.environ.get("TABREC_RAG_MODE", "hybrid"),
+                }
+            )
+            return
+
+        path = "/" if self.path == "/" else unquote(self.path.split("?", 1)[0])
+        self._serve_static(path)
+
+    def do_POST(self) -> None:
+        self._stream_started = False
+        if self.path not in {"/api/ask", "/api/ask/stream"}:
+            self._send_json({"error": "not found"}, status=404)
+            return
+
+        try:
+            input_payload = self._input_payload()
+            if self.path == "/api/ask/stream":
+                self._stream_answer(input_payload)
+            else:
+                state, performance = _execute_agent(input_payload)
+                self._send_json(_state_to_response(state, performance))
+        except Exception as error:  # noqa: BLE001
+            if self.path == "/api/ask/stream" and self._stream_started:
+                self._send_stream_event({"type": "error", "message": str(error)})
+                self.close_connection = True
+            else:
+                self._send_json({"error": str(error)}, status=500)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+        return json.loads(raw or "{}")
+
+    def _input_payload(self) -> InputPayload:
+        payload = self._read_json()
+        question = (payload.get("question") or payload.get("user_query") or "").strip()
+        if not question:
+            raise ValueError("question is required")
+        return InputPayload(
+            user_query=question,
+            top_k=int(payload.get("top_k") or 3),
+            index_name=payload.get("index_name") or "mimo_rag_index",
+        )
+
+    def _stream_answer(self, payload: InputPayload) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._stream_started = True
+        self.close_connection = True
+
+        self._send_stream_event(
+            {
+                "type": "progress",
+                "index": 0,
+                "node": "retrieve_tables",
+                "detail": "正在检索 Excel 知识库中的候选表格",
+                "elapsed_ms": 0,
+            }
+        )
+
+        def emit_progress(
+            node_name: str,
+            update: dict[str, Any],
+            live_state: dict[str, Any],
+            elapsed_ms: int,
+        ) -> None:
+            event = _node_progress_event(
+                node_name,
+                update,
+                live_state,
+                elapsed_ms=elapsed_ms,
+            )
+            if event is not None:
+                self._send_stream_event(event)
+
+        live_state, performance = _execute_agent(payload, emit_progress)
+        elapsed_ms = performance["total_elapsed_ms"]
+        response = _state_to_response(live_state, performance)
+        self._send_stream_event(
+            {
+                "type": "progress",
+                "index": 4,
+                "node": "complete",
+                "detail": "任务完成",
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+        self._send_stream_event(
+            {
+                "type": "result",
+                "data": response,
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+        self._send_stream_event({"type": "done", "elapsed_ms": elapsed_ms})
+
+    def _send_stream_event(self, payload: dict[str, Any]) -> None:
+        try:
+            body = (
+                json.dumps(payload, ensure_ascii=False, default=_json_default) + "\n"
+            ).encode("utf-8")
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False, default=_json_default).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_static(self, path: str) -> None:
+        target = FRONTEND_DIR / ("index.html" if path == "/" else path.lstrip("/"))
+        target = target.resolve()
+        if not str(target).startswith(str(FRONTEND_DIR.resolve())) or not target.exists():
+            self._send_json({"error": "not found"}, status=404)
+            return
+
+        content_type = "text/plain; charset=utf-8"
+        if target.suffix == ".html":
+            content_type = "text/html; charset=utf-8"
+        elif target.suffix == ".css":
+            content_type = "text/css; charset=utf-8"
+        elif target.suffix == ".js":
+            content_type = "application/javascript; charset=utf-8"
+
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _node_progress_event(
+    node_name: str,
+    update: dict[str, Any],
+    state: dict[str, Any],
+    elapsed_ms: int,
+) -> dict[str, Any] | None:
+    detail = ""
+    index = 2
+
+    if node_name == "retrieve_tables":
+        hit_count = len(update.get("retrieval_hits") or [])
+        table_count = len(update.get("retrieved_tables") or [])
+        index = 1
+        detail = f"已召回 {hit_count} 个结果、解析 {table_count} 张候选表，正在理解问题"
+    elif node_name == "route_intent":
+        route = update.get("task_route")
+        operation = getattr(route, "operation", "unknown")
+        index = 1
+        detail = f"已识别为 {operation} 任务，正在构建规划上下文"
+    elif node_name == "build_rag_context":
+        index = 1
+        detail = "候选表上下文已构建，正在生成执行计划"
+    elif node_name == "mark_react_step":
+        step = update.get("react_step") or state.get("react_step") or 1
+        if state.get("query_spec"):
+            index = 2
+            detail = f"进入 Agent 第 {step} 步，正在根据 Observation 决定下一动作"
+        else:
+            index = 1
+            detail = f"进入 Agent 第 {step} 步，正在规划任务"
+    elif node_name == "plan_react_action":
+        action = update.get("pending_action") or state.get("pending_action")
+        tool_name = getattr(action, "tool_name", "unknown")
+        index = 2
+        detail = f"计划完成，下一动作：{tool_name}"
+    elif node_name == "execute_react_action":
+        observation = (update.get("tool_observations") or [])[-1:]
+        if observation:
+            item = observation[0]
+            detail = _compact_progress_text(item.message)
+            tool_name = item.tool_name
+        else:
+            action = state.get("pending_action")
+            tool_name = getattr(action, "tool_name", "tool")
+            detail = f"{tool_name} 已执行"
+        index = 2
+        detail = f"{tool_name}：{detail}"
+    elif node_name == "verify":
+        verification = update.get("verification")
+        passed = getattr(verification, "passed", False)
+        index = 3 if passed else 2
+        detail = (
+            "执行结果校验通过，正在生成答案"
+            if passed
+            else f"执行校验未通过：{_compact_progress_text(getattr(verification, 'reason', ''))}"
+        )
+    elif node_name == "synthesize":
+        index = 3
+        detail = "答案已生成，正在检查证据和图表"
+    elif node_name == "mark_review_step":
+        step = update.get("review_step") or state.get("review_step") or 1
+        index = 3
+        detail = f"正在进行第 {step} 次结果审查"
+    elif node_name == "review_output":
+        review = update.get("artifact_review")
+        passed = getattr(review, "passed", False)
+        index = 3
+        detail = (
+            "答案、证据和图表审查通过"
+            if passed
+            else f"审查发现问题：{_compact_progress_text(getattr(review, 'reason', ''))}"
+        )
+    elif node_name == "prepare_answer_repair":
+        index = 3
+        detail = "正在根据审查意见重新组织答案"
+    elif node_name == "prepare_output_repair":
+        index = 1
+        detail = "审查未通过，正在携带反馈重新规划任务"
+    else:
+        return None
+
+    return {
+        "type": "progress",
+        "index": index,
+        "node": node_name,
+        "detail": detail,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _compact_progress_text(value: Any, limit: int = 88) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _state_to_response(
+    state: dict[str, Any],
+    performance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    route = state.get("task_route")
+    final_answer = state["final_answer"]
+    result = state.get("compute_result")
+    table = _selected_table_from_state(state)
+
+    return {
+        "mode": "langgraph_react",
+        "operation": getattr(route, "operation", "unknown"),
+        "answer": final_answer.answer,
+        "selected_table": _selected_table(table),
+        "retrieval": _retrieval_payload(state),
+        "task_route": _dump(route),
+        "query_spec": _dump(state.get("query_spec")),
+        "tool_observations": _dump(state.get("tool_observations") or []),
+        "route_history": state.get("route_history", []),
+        "artifact_review": _dump(state.get("artifact_review")),
+        "performance": performance or {},
+        "result": {
+            "answer": final_answer.answer,
+            "success": getattr(result, "success", False) if result else False,
+            "details": _result_details(state),
+            "visualization_html": _visualization_html(state),
+        },
+    }
+
+
+def _selected_table(table: Any) -> dict[str, Any] | None:
+    if table is None:
+        return None
+    return {
+        "workbook": getattr(table, "workbook_id", ""),
+        "workbook_path": getattr(table, "workbook_id", ""),
+        "sheet": getattr(table, "sheet_name", ""),
+        "row_range": [0, max(len(getattr(table, "rows", [])) - 1, 0)],
+        "columns": getattr(table, "columns", []),
+    }
+
+
+def _retrieval_payload(state: dict[str, Any]) -> dict[str, Any]:
+    cards = state.get("retrieved_table_cards") or []
+    hits = {hit.table_id: hit for hit in state.get("retrieval_hits") or []}
+    workbooks = []
+    for card in cards:
+        hit = hits.get(card.table_id)
+        workbooks.append(
+            {
+                "workbook_name": card.workbook_id,
+                "workbook_path": card.workbook_id,
+                "score": getattr(hit, "score", 0.0),
+                "sheets": [
+                    {
+                        "sheet_name": card.sheet_name,
+                        "score": getattr(hit, "score", 0.0),
+                        "chunks": [
+                            {
+                                "chunk_id": card.table_id,
+                                "score": getattr(hit, "score", 0.0),
+                                "sheet_name": card.sheet_name,
+                                "row_start": 0,
+                                "row_end": max(len(card.sample_rows) - 1, 0),
+                                "text": card.summary,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    return {"query": state["input"].user_query, "workbooks": workbooks}
+
+
+def _result_details(state: dict[str, Any]) -> dict[str, Any]:
+    table = _selected_table_from_state(state)
+    result = state.get("compute_result")
+    observations = state.get("tool_observations") or []
+    calculation = next(
+        (item.data for item in reversed(observations) if item.tool_name == "run_calculation"),
+        {},
+    )
+    chart = next(
+        (item.data for item in reversed(observations) if item.tool_name == "generate_chart"),
+        {},
+    )
+    table_plan = next(
+        (
+            item.data
+            for item in reversed(observations)
+            if item.tool_name == "execute_table_plan"
+        ),
+        {},
+    )
+    evidence_rows = (
+        table_plan.get("rows")
+        or table_plan.get("result_rows")
+        or calculation.get("evidence_rows")
+        or calculation.get("result_rows")
+        or chart.get("rows")
+        or (getattr(table, "rows", [])[:10] if table else [])
+    )
+    return {
+        "preview_rows": evidence_rows,
+        "intermediate_steps": getattr(result, "intermediate_steps", []) if result else [],
+        "calculation": _dump(calculation),
+        "table_plan": _dump(table_plan),
+        "chart": _dump(chart),
+        "tool_observations": _dump(state.get("tool_observations") or []),
+        "route_history": state.get("route_history", []),
+    }
+
+
+def _visualization_html(state: dict[str, Any]) -> str | None:
+    from tabrec_agent.charting import render_chart_html
+
+    observations = state.get("tool_observations") or []
+    chart_observation = next(
+        (
+            item
+            for item in reversed(observations)
+            if item.tool_name == "generate_chart" and item.success
+        ),
+        None,
+    )
+    if chart_observation is None:
+        return None
+    return render_chart_html(chart_observation.data)
+
+
+def _selected_table_from_state(state: dict[str, Any]) -> Any:
+    tables = state.get("retrieved_tables") or []
+    if not tables:
+        return None
+    spec = state.get("query_spec")
+    index = getattr(spec, "target_table_index", 0) if spec else 0
+    return tables[min(max(index, 0), len(tables) - 1)]
+
+
+def _chart_html(chart_type: str, x_column: str, y_column: str, points: list[tuple[str, float]]) -> str:
+    title = f"{y_column} by {x_column}"
+    if chart_type in {"pie", "doughnut"}:
+        svg = _pie_svg(points, doughnut=chart_type == "doughnut")
+    elif chart_type == "radar":
+        svg = _radar_svg(points)
+    elif chart_type == "scatter":
+        svg = _scatter_svg(points)
+    elif chart_type == "line":
+        svg = _line_svg(points)
+    else:
+        svg = _bar_svg(points)
+    return f"""
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #172033; background: #f8fbff; }}
+    .wrap {{ padding: 16px; }}
+    h3 {{ margin: 0 0 4px; font-size: 18px; }}
+    p {{ margin: 0 0 12px; color: #667085; font-size: 13px; }}
+    svg {{ width: 100%; height: auto; display: block; }}
+    .label {{ font-size: 11px; fill: #475467; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h3>{_escape_html(title)}</h3>
+    <p>chart_type={_escape_html(chart_type)} · generated by TabRec V2 backend</p>
+    {svg}
+  </div>
+</body>
+</html>
+"""
+
+
+def _bar_svg(points: list[tuple[str, float]]) -> str:
+    width, height = 720, 360
+    left, top, bottom = 54, 28, 64
+    max_value = max(value for _, value in points) or 1
+    bar_gap = 8
+    bar_width = (width - left - 24) / max(len(points), 1) - bar_gap
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img">']
+    parts.append(f'<line x1="{left}" y1="{height-bottom}" x2="{width-16}" y2="{height-bottom}" stroke="#c5cfdb"/>')
+    for index, (label, value) in enumerate(points):
+        x = left + index * (bar_width + bar_gap)
+        bar_height = (height - top - bottom) * value / max_value
+        y = height - bottom - bar_height
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_width:.1f}" height="{bar_height:.1f}" rx="5" fill="#2563eb"/>')
+        parts.append(f'<text class="label" x="{x + bar_width / 2:.1f}" y="{height-42}" text-anchor="middle">{_escape_html(label)}</text>')
+        parts.append(f'<text class="label" x="{x + bar_width / 2:.1f}" y="{y-6:.1f}" text-anchor="middle">{value:g}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _line_svg(points: list[tuple[str, float]]) -> str:
+    width, height = 720, 360
+    left, top, bottom = 54, 28, 64
+    max_value = max(value for _, value in points) or 1
+    span = max(len(points) - 1, 1)
+    coords = []
+    for index, (_, value) in enumerate(points):
+        x = left + index * (width - left - 28) / span
+        y = height - bottom - (height - top - bottom) * value / max_value
+        coords.append((x, y))
+    line = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img">']
+    parts.append(f'<polyline points="{line}" fill="none" stroke="#2563eb" stroke-width="3"/>')
+    for (x, y), (label, value) in zip(coords, points):
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#2563eb"/>')
+        parts.append(f'<text class="label" x="{x:.1f}" y="{height-42}" text-anchor="middle">{_escape_html(label)}</text>')
+        parts.append(f'<text class="label" x="{x:.1f}" y="{y-8:.1f}" text-anchor="middle">{value:g}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _scatter_svg(points: list[tuple[str, float]]) -> str:
+    width, height = 720, 360
+    left, top, right, bottom = 60, 28, 24, 60
+    values = [value for _, value in points]
+    minimum = min(values)
+    maximum = max(values)
+    span = maximum - minimum or 1
+    step = (width - left - right) / max(len(points) - 1, 1)
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img">']
+    parts.append(
+        f'<line x1="{left}" y1="{height-bottom}" x2="{width-right}" '
+        f'y2="{height-bottom}" stroke="#c5cfdb"/>'
+    )
+    for index, (label, value) in enumerate(points):
+        x = left + index * step
+        y = top + (height - top - bottom) * (maximum - value) / span
+        parts.append(
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="6" fill="#2563eb" '
+            f'stroke="#ffffff" stroke-width="2"/>'
+        )
+        parts.append(
+            f'<text class="label" x="{x:.1f}" y="{height-38}" '
+            f'text-anchor="middle">{_escape_html(label)}</text>'
+        )
+        parts.append(
+            f'<text class="label" x="{x:.1f}" y="{y-10:.1f}" '
+            f'text-anchor="middle">{value:g}</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _pie_svg(points: list[tuple[str, float]], doughnut: bool = False) -> str:
+    width, height = 720, 360
+    cx, cy, radius = 190, 180, 120
+    total = sum(max(value, 0) for _, value in points) or 1
+    colors = ["#2563eb", "#16a34a", "#f59e0b", "#dc2626", "#7c3aed", "#0891b2", "#ea580c", "#4f46e5"]
+    start = -math.pi / 2
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img">']
+    for index, (label, value) in enumerate(points):
+        angle = max(value, 0) / total * math.tau
+        end = start + angle
+        large = 1 if angle > math.pi else 0
+        x1, y1 = cx + radius * math.cos(start), cy + radius * math.sin(start)
+        x2, y2 = cx + radius * math.cos(end), cy + radius * math.sin(end)
+        color = colors[index % len(colors)]
+        parts.append(
+            f'<path d="M {cx} {cy} L {x1:.1f} {y1:.1f} A {radius} {radius} 0 {large} 1 {x2:.1f} {y2:.1f} Z" fill="{color}"/>'
+        )
+        legend_y = 42 + index * 24
+        parts.append(f'<rect x="380" y="{legend_y-12}" width="12" height="12" rx="2" fill="{color}"/>')
+        parts.append(f'<text class="label" x="400" y="{legend_y}">{_escape_html(label)} · {value:g} · {value/total:.1%}</text>')
+        start = end
+    if doughnut:
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="58" fill="#f8fbff"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _radar_svg(points: list[tuple[str, float]]) -> str:
+    width, height = 720, 360
+    cx, cy, radius = 190, 180, 120
+    max_value = max(value for _, value in points) or 1
+    coords = []
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img">']
+    for index, (label, value) in enumerate(points):
+        angle = -math.pi / 2 + index * math.tau / len(points)
+        outer_x, outer_y = cx + radius * math.cos(angle), cy + radius * math.sin(angle)
+        value_radius = radius * value / max_value
+        x, y = cx + value_radius * math.cos(angle), cy + value_radius * math.sin(angle)
+        coords.append((x, y))
+        parts.append(f'<line x1="{cx}" y1="{cy}" x2="{outer_x:.1f}" y2="{outer_y:.1f}" stroke="#d0d7e2"/>')
+        parts.append(f'<text class="label" x="{outer_x:.1f}" y="{outer_y:.1f}" text-anchor="middle">{_escape_html(label)}</text>')
+    polygon = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    parts.append(f'<polygon points="{polygon}" fill="rgba(37,99,235,0.22)" stroke="#2563eb" stroke-width="3"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        if value in ("", None):
+            return None
+        return float(str(value).replace(",", "").replace("%", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _escape_html(value: Any) -> str:
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#039;")
+    )
+
+
+def _dump(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, list):
+        return [_dump(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _dump(item) for key, item in value.items()}
+    return value
+
+
+def _json_default(value: Any) -> Any:
+    dumped = _dump(value)
+    if dumped is value:
+        return str(value)
+    return dumped
+
+
+def main() -> None:
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "5002"))
+    server = ThreadingHTTPServer((host, port), TabRecHandler)
+    print(f"TabRec Agent backend running at http://{host}:{port}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

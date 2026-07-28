@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TabRec Agent</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="对话管理">
+        <div class="brand">
+          <div class="brand-mark">T</div>
+          <div>
+            <h1>TabRec Agent</h1>
+            <p>Excel 知识库分析助手</p>
+          </div>
+        </div>
+
+        <button class="new-chat" id="newChatButton" type="button">
+          <span>+</span>
+          新建提问
+        </button>
+
+        <div class="sidebar-section">
+          <div class="section-label">最近问题</div>
+          <div class="conversation-list" id="conversationList"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="status-dot"></div>
+          <span id="backendStatus">Mock UI，等待后端接口</span>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Table Retrieval + Agent Analysis</p>
+            <h2>面向企业 Excel 知识库的问答、计算与可视化</h2>
+          </div>
+          <div class="mode-switch" aria-label="Agent 模式">
+            <button class="mode active" data-mode="react" type="button">ReAct V2</button>
+          </div>
+        </header>
+
+        <section class="workspace">
+          <div class="chat-column">
+            <div class="message-stream" id="messageStream" aria-live="polite">
+              <div class="empty-state" id="emptyState">
+                <div class="empty-icon">⌁</div>
+                <h3>问一个关于 Excel 知识库的问题</h3>
+                <p>例如：对比 2023 和 2024 的收入增长率，并列出计算依据。</p>
+                <div class="sample-prompts">
+                  <button type="button" data-prompt="请帮我分析公司年度经营数据中，1月到12月销售金额的占比，并画成饼图。">
+                    年度经营饼图
+                  </button>
+                  <button type="button" data-prompt="田径运动会各班级总积分雷达图">
+                    田径积分图
+                  </button>
+                  <button type="button" data-prompt="2024 revenue growth?">
+                    Mock 增长率
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <form class="composer" id="questionForm">
+              <textarea
+                id="questionInput"
+                rows="1"
+                placeholder="输入你的问题，例如：帮我计算 2024 年同比增长率，并说明依据来自哪张表"
+                aria-label="输入问题"
+              ></textarea>
+              <button id="submitButton" type="submit">发送</button>
+            </form>
+          </div>
+
+          <aside class="inspector" aria-label="证据与可视化面板">
+            <div class="inspector-header">
+              <div>
+                <p class="eyebrow">Evidence</p>
+                <h3>证据与图表</h3>
+              </div>
+              <button class="ghost-button" id="clearInspectorButton" type="button">清空</button>
+            </div>
+
+            <div class="analysis-progress" id="analysisProgress">
+              <div class="progress-step active">
+                <span></span>
+                <strong>检索表格</strong>
+                <small>等待</small>
+              </div>
+              <div class="progress-step">
+                <span></span>
+                <strong>理解与规划</strong>
+                <small>等待</small>
+              </div>
+              <div class="progress-step">
+                <span></span>
+                <strong>执行与探索</strong>
+                <small>等待</small>
+              </div>
+              <div class="progress-step">
+                <span></span>
+                <strong>生成与审查</strong>
+                <small>等待</small>
+              </div>
+            </div>
+            <div class="progress-status" id="progressStatus">
+              等待任务
+            </div>
+
+            <div class="artifact-stack" id="artifactStack">
+              <div class="hint-card">
+                <strong>TabRec V2 后端</strong>
+                <p>已接入 LangGraph ReAct 主 Agent、只读 RAG adapter、证据表格和图表结果预览。</p>
+              </div>
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+
+    <template id="messageTemplate">
+      <article class="message">
+        <div class="avatar"></div>
+        <div class="bubble">
+          <div class="message-meta"></div>
+          <div class="message-content"></div>
+        </div>
+      </article>
+    </template>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

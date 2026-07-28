@@ -7,11 +7,30 @@ class InputPayload(BaseModel):
     user_query: str
     top_k: int = 3
     index_name: str = "default"
+    oracle_workbook_paths: list[str] = Field(default_factory=list)
+    benchmark_id: str | None = None
 
 
 class MainAgentConfig(BaseModel):
     max_retries: int = 2
+    react_max_steps: int = 6
+    output_review_max_steps: int = 2
     compute_max_steps: int = 6
+    planner_provider: Literal["auto", "dashscope", "rule"] = "auto"
+    planner_model: str = "qwen-plus"
+    planner_timeout_seconds: int = 35
+    planner_max_retries: int = 1
+    graph_recursion_limit: int = Field(default=80, ge=10, le=1000)
+    llm_max_calls_per_run: int | None = Field(default=None, ge=1)
+    exploration_confidence_threshold: float = 0.6
+    enable_spreadsheet_explorer: bool = True
+    explorer_max_steps: int = Field(default=3, ge=1, le=8)
+    explorer_render_max_calls: int = Field(default=1, ge=0, le=3)
+    explorer_model: str = "qwen-plus"
+    vision_model: str = "qwen-vl-plus"
+    enable_visual_exploration: bool = True
+    enable_llm_synthesis: bool = True
+    enable_llm_review: bool = True
 
 
 class WorkbookMeta(BaseModel):
@@ -78,10 +97,62 @@ class QuerySpec(BaseModel):
     metric: str | None = None
     operation: str | None = None
     filters: dict[str, Any] = Field(default_factory=dict)
+    filter_conditions: list[dict[str, Any]] = Field(default_factory=list)
+    target_table_index: int = 0
+    target_table_indices: list[int] = Field(default_factory=list)
+    combine_mode: Literal["single", "union"] = "single"
+    x_column: str | None = None
+    y_column: str | None = None
+    value_column: str | None = None
+    answer_columns: list[str] = Field(default_factory=list)
+    group_by: str | None = None
+    analysis_type: Literal[
+        "relationship",
+        "summary",
+        "auto",
+    ] = "auto"
+    analysis_columns: list[str] = Field(default_factory=list)
+    analysis_target_column: str | None = None
+    significance_level: float = Field(default=0.05, gt=0.0, lt=1.0)
+    aggregation: Literal[
+        "sum",
+        "mean",
+        "median",
+        "count",
+        "max",
+        "min",
+        "growth",
+        "difference",
+        "ratio",
+        "none",
+    ] = "none"
+    sort_by: str | None = None
+    sort_order: Literal["asc", "desc"] = "desc"
+    limit: int = Field(default=20, ge=1, le=100)
+    chart_type: Literal[
+        "bar",
+        "line",
+        "scatter",
+        "radar",
+        "pie",
+        "doughnut",
+        "table",
+    ] = "bar"
+    chart_title: str | None = None
+    x_axis_label: str | None = None
+    y_axis_label: str | None = None
     target_period: str | None = None
     baseline_period: str | None = None
     output_format: str = "text"
     target_table_ids: list[str] = Field(default_factory=list)
+    answer_instruction: str = ""
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    planner_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    structural_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    validation_checks: dict[str, bool] = Field(default_factory=dict)
+    validation_issues: list[str] = Field(default_factory=list)
+    reason: str = ""
+    planner: str = "rule"
 
 
 class ComputeAgentRequest(BaseModel):
@@ -89,6 +160,89 @@ class ComputeAgentRequest(BaseModel):
     rag_context: RAGContext
     tables: list[TableIR]
     max_steps: int = 6
+
+
+class TaskRoute(BaseModel):
+    operation: Literal[
+        "lookup",
+        "calculate",
+        "visualize",
+        "compare",
+        "summarize",
+        "analyze",
+        "clarify",
+    ]
+    confidence: float = 0.0
+    reason: str = ""
+    needs_chart: bool = False
+    needs_calculation: bool = False
+
+
+class ReActAction(BaseModel):
+    tool_name: Literal[
+        "inspect_table",
+        "search_cells",
+        "replan",
+        "execute_table_plan",
+        "run_calculation",
+        "generate_chart",
+        "profile_table",
+        "analyze_relationship",
+        "build_summary_evidence",
+        "ask_clarification",
+        "finish",
+    ]
+    rationale: str
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolObservation(BaseModel):
+    tool_name: str
+    success: bool
+    message: str
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExplorerAction(BaseModel):
+    tool_name: Literal[
+        "inspect_region",
+        "search_cells",
+        "render_region",
+        "visual_inspect",
+        "finish",
+    ]
+    rationale: str
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExplorerObservation(BaseModel):
+    tool_name: str
+    success: bool
+    message: str
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExplorationRequest(BaseModel):
+    user_query: str
+    candidate_tables: list[TableIR]
+    current_query_spec: QuerySpec | None = None
+    parser_issues: list[str] = Field(default_factory=list)
+    validation_issues: list[str] = Field(default_factory=list)
+    previous_observations: list[ToolObservation] = Field(default_factory=list)
+    repair_feedback: str = ""
+
+
+class ExplorationReport(BaseModel):
+    status: Literal["resolved", "clarify", "unresolved"]
+    recommended_action: Literal["keep_plan", "replan", "clarify"]
+    target_table_indices: list[int] = Field(default_factory=list)
+    suggested_header_plan: dict[str, Any] | None = None
+    suggested_query_spec_patch: dict[str, Any] = Field(default_factory=dict)
+    premise_conflict: str | None = None
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    used_visual_inspection: bool = False
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str = ""
 
 
 class CellCitation(BaseModel):
@@ -118,7 +272,22 @@ class ComputeResult(BaseModel):
 class VerificationResult(BaseModel):
     passed: bool
     reason: str
-    retry_target: Literal["none", "retrieve_tables", "call_compute_agent"] = "none"
+    retry_target: Literal["none", "retrieve_tables", "react_loop", "call_compute_agent"] = "none"
+
+
+class ArtifactReview(BaseModel):
+    passed: bool
+    reason: str
+    issues: list[str] = Field(default_factory=list)
+    repair_target: Literal[
+        "none",
+        "answer",
+        "evidence",
+        "chart",
+        "plan",
+        "explore",
+    ] = "none"
+    reviewer: str = "rules"
 
 
 class FinalAnswer(BaseModel):

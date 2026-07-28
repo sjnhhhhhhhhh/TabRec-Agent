@@ -3,10 +3,20 @@ from langgraph.graph import END, START, StateGraph
 from .nodes import (
     build_rag_context,
     call_compute_agent,
+    direct_compute,
+    execute_react_action,
     mark_compute_attempt,
+    mark_direct_compute_attempt,
+    mark_react_step,
+    mark_review_step,
     mark_retrieval_attempt,
+    plan_react_action,
+    prepare_answer_repair,
+    prepare_output_repair,
     prepare_run,
     retrieve_tables,
+    route_intent,
+    review_output,
     synthesize,
     verify,
 )
@@ -39,10 +49,138 @@ def route_after_verification(state: AgentState) -> str:
             return "retry_compute"
         return "finish"
 
+    if retry_target == "react_loop":
+        if retry_count.get("react_loop", 0) <= config.max_retries:
+            return "retry_react"
+        return "finish"
+
     return "finish"
 
 
-def build_graph():
+def route_after_direct_verification(state: AgentState) -> str:
+    verification = state.get("verification")
+    if verification is None or verification.passed:
+        return "finish"
+
+    retry_target = verification.retry_target
+    retry_count = state.get("retry_count", {})
+    config = state.get("config") or MainAgentConfig()
+
+    if retry_target == "retrieve_tables":
+        if retry_count.get("retrieve_tables", 0) <= config.max_retries:
+            return "retry_retrieval"
+        return "finish"
+
+    if retry_target == "call_compute_agent":
+        if retry_count.get("direct_compute", 0) <= config.max_retries:
+            return "retry_direct_compute"
+        return "finish"
+
+    return "finish"
+
+
+def route_after_react_action(state: AgentState) -> str:
+    action = state.get("pending_action")
+    result = state.get("compute_result")
+    config = state.get("config") or MainAgentConfig()
+
+    if result is not None and result.success:
+        return "verify"
+    if result is not None and result.error == "clarification_required":
+        return "verify"
+    if action is not None and action.tool_name == "finish":
+        return "verify"
+    if state.get("react_step", 0) >= config.react_max_steps:
+        return "verify"
+    if action is not None and action.tool_name in {
+        "inspect_table",
+        "search_cells",
+        "replan",
+    }:
+        return "continue"
+    return "continue"
+
+
+def route_after_output_review(state: AgentState) -> str:
+    review = state.get("artifact_review")
+    if review is None or review.passed:
+        return "finish"
+    if review.repair_target == "none":
+        return "finish"
+    if review.repair_target == "answer":
+        return "resynthesize"
+    return "repair"
+
+
+def build_react_graph():
+    graph = StateGraph(AgentState)
+
+    graph.add_node("prepare_run", prepare_run)
+    graph.add_node("mark_retrieval_attempt", mark_retrieval_attempt)
+    graph.add_node("retrieve_tables", retrieve_tables)
+    graph.add_node("route_intent", route_intent)
+    graph.add_node("build_rag_context", build_rag_context)
+    graph.add_node("mark_react_step", mark_react_step)
+    graph.add_node("plan_react_action", plan_react_action)
+    graph.add_node("execute_react_action", execute_react_action)
+    graph.add_node("verify", verify)
+    graph.add_node("synthesize", synthesize)
+    graph.add_node("mark_review_step", mark_review_step)
+    graph.add_node("review_output", review_output)
+    graph.add_node("prepare_output_repair", prepare_output_repair)
+    graph.add_node("prepare_answer_repair", prepare_answer_repair)
+
+    graph.add_edge(START, "prepare_run")
+    graph.add_edge("prepare_run", "mark_retrieval_attempt")
+    graph.add_edge("mark_retrieval_attempt", "retrieve_tables")
+    graph.add_conditional_edges(
+        "retrieve_tables",
+        route_after_retrieval,
+        {
+            "has_hits": "route_intent",
+            "no_hits": "synthesize",
+        },
+    )
+    graph.add_edge("route_intent", "build_rag_context")
+    graph.add_edge("build_rag_context", "mark_react_step")
+    graph.add_edge("mark_react_step", "plan_react_action")
+    graph.add_edge("plan_react_action", "execute_react_action")
+    graph.add_conditional_edges(
+        "execute_react_action",
+        route_after_react_action,
+        {
+            "continue": "mark_react_step",
+            "verify": "verify",
+        },
+    )
+    graph.add_conditional_edges(
+        "verify",
+        route_after_verification,
+        {
+            "retry_retrieval": "mark_retrieval_attempt",
+            "retry_compute": "mark_react_step",
+            "retry_react": "mark_react_step",
+            "finish": "synthesize",
+        },
+    )
+    graph.add_edge("synthesize", "mark_review_step")
+    graph.add_edge("mark_review_step", "review_output")
+    graph.add_conditional_edges(
+        "review_output",
+        route_after_output_review,
+        {
+            "finish": END,
+            "resynthesize": "prepare_answer_repair",
+            "repair": "prepare_output_repair",
+        },
+    )
+    graph.add_edge("prepare_answer_repair", "synthesize")
+    graph.add_edge("prepare_output_repair", "mark_react_step")
+
+    return graph.compile()
+
+
+def build_subagent_graph():
     graph = StateGraph(AgentState)
 
     graph.add_node("prepare_run", prepare_run)
@@ -80,3 +218,47 @@ def build_graph():
     graph.add_edge("synthesize", END)
 
     return graph.compile()
+
+
+def build_direct_graph():
+    graph = StateGraph(AgentState)
+
+    graph.add_node("prepare_run", prepare_run)
+    graph.add_node("mark_retrieval_attempt", mark_retrieval_attempt)
+    graph.add_node("retrieve_tables", retrieve_tables)
+    graph.add_node("build_rag_context", build_rag_context)
+    graph.add_node("mark_direct_compute_attempt", mark_direct_compute_attempt)
+    graph.add_node("direct_compute", direct_compute)
+    graph.add_node("verify", verify)
+    graph.add_node("synthesize", synthesize)
+
+    graph.add_edge(START, "prepare_run")
+    graph.add_edge("prepare_run", "mark_retrieval_attempt")
+    graph.add_edge("mark_retrieval_attempt", "retrieve_tables")
+    graph.add_conditional_edges(
+        "retrieve_tables",
+        route_after_retrieval,
+        {
+            "has_hits": "build_rag_context",
+            "no_hits": "synthesize",
+        },
+    )
+    graph.add_edge("build_rag_context", "mark_direct_compute_attempt")
+    graph.add_edge("mark_direct_compute_attempt", "direct_compute")
+    graph.add_edge("direct_compute", "verify")
+    graph.add_conditional_edges(
+        "verify",
+        route_after_direct_verification,
+        {
+            "retry_retrieval": "mark_retrieval_attempt",
+            "retry_direct_compute": "mark_direct_compute_attempt",
+            "finish": "synthesize",
+        },
+    )
+    graph.add_edge("synthesize", END)
+
+    return graph.compile()
+
+
+def build_graph():
+    return build_react_graph()

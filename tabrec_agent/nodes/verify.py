@@ -9,17 +9,25 @@ def verify(state: AgentState) -> dict:
         return {
             "verification": VerificationResult(
                 passed=False,
-                reason="No compute result returned by compute agent.",
-                retry_target="call_compute_agent",
+                reason="Exploration ended without an executable result.",
+                retry_target="react_loop",
             )
         }
 
     if not result.success:
+        if result.error == "clarification_required":
+            return {
+                "verification": VerificationResult(
+                    passed=True,
+                    reason="Agent decided to ask the user for clarification.",
+                    retry_target="none",
+                )
+            }
         return {
             "verification": VerificationResult(
                 passed=False,
                 reason=result.error or "Compute agent failed.",
-                retry_target="call_compute_agent",
+                retry_target="react_loop",
             )
         }
 

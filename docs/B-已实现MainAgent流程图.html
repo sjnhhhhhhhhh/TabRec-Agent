@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B 已实现 MainAgent 流程图</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #111827;
+      background: #f8fafc;
+    }
+
+    main {
+      width: min(1360px, calc(100% - 48px));
+      margin: 0 auto;
+      padding: 32px 0 48px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+    }
+
+    p {
+      margin: 0;
+      color: #475569;
+      line-height: 1.7;
+    }
+
+    section {
+      margin-top: 24px;
+      padding: 24px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #ffffff;
+      overflow-x: auto;
+    }
+
+    h2 {
+      margin: 0 0 16px;
+      font-size: 20px;
+    }
+
+    .mermaid {
+      min-width: 1080px;
+    }
+
+    .note {
+      margin-top: 12px;
+      color: #64748b;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>B 已实现 MainAgent 流程图</h1>
+    <p>
+      只画当前代码里已经实现的 MainAgent 主流程：初始化、尝试计数、RAG mock 召回、上下文构造、
+      计算 Agent mock、校验、答案合成和条件重试。不包含尚未实现的 rerank、意图识别、可视化分支。
+    </p>
+
+    <section>
+      <h2>代码对应流程</h2>
+      <pre class="mermaid">
+flowchart TD
+    start([START&lt;br/&gt;MainAgent.invoke])
+    end_node([END&lt;br/&gt;返回 final_answer])
+
+    subgraph B["B 已实现：MainAgent 主编排"]
+        prepare["prepare_run&lt;br/&gt;初始化 config errors retry_count route_history"]
+        mark_retrieval["mark_retrieval_attempt&lt;br/&gt;retry_count.retrieve_tables 加 1&lt;br/&gt;记录 route_history"]
+        has_hits{"route_after_retrieval&lt;br/&gt;retrieval_hits 是否为空？"}
+        build_context["build_rag_context&lt;br/&gt;TableCard 组织成 RAGContext.context_text"]
+        mark_compute["mark_compute_attempt&lt;br/&gt;retry_count.call_compute_agent 加 1&lt;br/&gt;记录 route_history"]
+        verify["verify&lt;br/&gt;检查 compute_result 是否存在&lt;br/&gt;检查 success 和 cited_cells"]
+        verify_route{"route_after_verification&lt;br/&gt;是否通过或是否可重试？"}
+        synthesize["synthesize&lt;br/&gt;生成 FinalAnswer&lt;br/&gt;处理 no hit / missing result / warning"]
+    end
+
+    subgraph A["A 接口占位：当前是 mock"]
+        retrieve["retrieve_tables&lt;br/&gt;返回 retrieval_hits&lt;br/&gt;retrieved_table_cards&lt;br/&gt;retrieved_tables"]
+    end
+
+    subgraph C["C 接口占位：当前是 mock"]
+        compute["call_compute_agent&lt;br/&gt;构造 ComputeAgentRequest&lt;br/&gt;返回 QuerySpec 和 ComputeResult"]
+    end
+
+    start --> prepare
+    prepare --> mark_retrieval
+    mark_retrieval --> retrieve
+    retrieve --> has_hits
+
+    has_hits -->|"no_hits"| synthesize
+    has_hits -->|"has_hits"| build_context
+
+    build_context --> mark_compute
+    mark_compute --> compute
+    compute --> verify
+    verify --> verify_route
+
+    verify_route -->|"finish&lt;br/&gt;通过或不可重试"| synthesize
+    verify_route -->|"retry_retrieval&lt;br/&gt;未超过 max_retries"| mark_retrieval
+    verify_route -->|"retry_compute&lt;br/&gt;未超过 max_retries"| mark_compute
+
+    synthesize --> end_node
+
+    classDef b fill:#eef2ff,stroke:#4f46e5,stroke-width:2px,color:#111827;
+    classDef a fill:#ecfdf5,stroke:#16a34a,stroke-width:2px,color:#111827;
+    classDef c fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#111827;
+    classDef decision fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#111827;
+    classDef terminal fill:#f8fafc,stroke:#334155,stroke-width:2px,color:#111827;
+
+    class prepare,mark_retrieval,build_context,mark_compute,verify,synthesize b;
+    class retrieve a;
+    class compute c;
+    class has_hits,verify_route decision;
+    class start,end_node terminal;
+      </pre>
+      <p class="note">
+        这张图和当前 `tabrec_agent/graph.py` 一一对应。A/C 两个节点目前只是 mock 接口，但已经被 MainAgent 串入主流程。
+      </p>
+    </section>
+
+    <section>
+      <h2>极简讲解版</h2>
+      <pre class="mermaid">
+flowchart LR
+    q([用户问题])
+    init["B 初始化状态&lt;br/&gt;prepare_run"]
+    rag_try["B 记录召回尝试&lt;br/&gt;mark_retrieval_attempt"]
+    rag["A mock 召回&lt;br/&gt;retrieve_tables"]
+    hit{"是否有召回结果？"}
+    context["B 构造上下文&lt;br/&gt;build_rag_context"]
+    compute_try["B 记录计算尝试&lt;br/&gt;mark_compute_attempt"]
+    compute["C mock 计算 Agent&lt;br/&gt;call_compute_agent"]
+    check["B 校验结果&lt;br/&gt;verify"]
+    route{"通过 / 重试 / 结束"}
+    answer["B 合成答案&lt;br/&gt;synthesize"]
+    out([FinalAnswer])
+
+    q --> init --> rag_try --> rag --> hit
+    hit -->|"无结果"| answer
+    hit -->|"有结果"| context --> compute_try --> compute --> check --> route
+    route -->|"通过或超出重试"| answer --> out
+    route -->|"召回重试"| rag_try
+    route -->|"计算重试"| compute_try
+
+    classDef b fill:#eef2ff,stroke:#4f46e5,stroke-width:2px,color:#111827;
+    classDef a fill:#ecfdf5,stroke:#16a34a,stroke-width:2px,color:#111827;
+    classDef c fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#111827;
+    classDef decision fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#111827;
+    classDef terminal fill:#f8fafc,stroke:#334155,stroke-width:2px,color:#111827;
+
+    class init,rag_try,context,compute_try,check,answer b;
+    class rag a;
+    class compute c;
+    class hit,route decision;
+    class q,out terminal;
+      </pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: "default",
+      securityLevel: "loose",
+      flowchart: {
+        curve: "basis",
+        htmlLabels: true
+      }
+    });
+  </script>
+</body>
+</html>

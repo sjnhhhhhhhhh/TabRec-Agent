@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B MainAgent 主编排流程图</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #111827;
+      background: #f8fafc;
+    }
+
+    main {
+      width: min(1440px, calc(100% - 48px));
+      margin: 0 auto;
+      padding: 32px 0 48px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+    }
+
+    p {
+      margin: 0;
+      color: #475569;
+      line-height: 1.7;
+    }
+
+    section {
+      margin-top: 24px;
+      padding: 24px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #ffffff;
+      overflow-x: auto;
+    }
+
+    h2 {
+      margin: 0 0 16px;
+      font-size: 20px;
+    }
+
+    .mermaid {
+      min-width: 1120px;
+    }
+
+    .note {
+      margin-top: 12px;
+      color: #64748b;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>B MainAgent 主编排流程图</h1>
+    <p>
+      这张图对应 B 同学负责的外层主 Agent。A 负责 Excel RAG 召回节点，C 负责 ReAct 计算子 Agent，
+      B 负责状态、路由、重试、上下文组织、校验和最终输出。
+    </p>
+
+    <section>
+      <h2>主 Agent 详细流程</h2>
+      <pre class="mermaid">
+flowchart TD
+    start([用户问题])
+    end_node([最终答案])
+
+    subgraph B["B MainAgent 主编排"]
+        prepare["prepare_run&lt;br/&gt;初始化 config errors retry_count route_history"]
+        mark_retrieval["mark_retrieval_attempt&lt;br/&gt;记录召回尝试次数"]
+        route_retrieval{"是否召回到表格？"}
+        build_context["build_rag_context&lt;br/&gt;TableCard 转小模型上下文"]
+        mark_compute["mark_compute_attempt&lt;br/&gt;记录计算尝试次数"]
+        verify["verify&lt;br/&gt;检查成功状态 异常值 引用单元格"]
+        route_verify{"校验是否通过？"}
+        synthesize["synthesize&lt;br/&gt;生成最终回答和 warning"]
+    end
+
+    subgraph A["A Excel RAG"]
+        retrieve["retrieve_tables&lt;br/&gt;向量召回 关键词召回 rerank"]
+        table_cards["TableCard&lt;br/&gt;摘要 字段 样例行 embedding_text"]
+        table_ir["TableIR&lt;br/&gt;完整结构化表格供计算使用"]
+    end
+
+    subgraph C["C ReAct 计算子 Agent"]
+        compute["call_compute_agent&lt;br/&gt;查表 写 pandas 执行 修错"]
+        query_spec["QuerySpec&lt;br/&gt;结构化计算意图"]
+        compute_result["ComputeResult&lt;br/&gt;结果 步骤 引用单元格 trace"]
+    end
+
+    start --> prepare
+    prepare --> mark_retrieval
+    mark_retrieval --> retrieve
+    retrieve --> table_cards
+    retrieve --> table_ir
+    retrieve --> route_retrieval
+
+    route_retrieval -->|"没有召回结果"| synthesize
+    route_retrieval -->|"有召回结果"| build_context
+
+    table_cards -.-> build_context
+    table_ir -.-> compute
+
+    build_context --> mark_compute
+    mark_compute --> compute
+    compute --> query_spec
+    compute --> compute_result
+    compute --> verify
+
+    compute_result -.-> verify
+    verify --> route_verify
+
+    route_verify -->|"通过"| synthesize
+    route_verify -->|"召回不准 且未超重试"| mark_retrieval
+    route_verify -->|"计算失败 且未超重试"| mark_compute
+    route_verify -->|"超过重试次数"| synthesize
+
+    synthesize --> end_node
+
+    classDef b fill:#eef2ff,stroke:#4f46e5,stroke-width:2px,color:#111827;
+    classDef a fill:#ecfdf5,stroke:#16a34a,stroke-width:2px,color:#111827;
+    classDef c fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#111827;
+    classDef decision fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#111827;
+    classDef terminal fill:#f8fafc,stroke:#334155,stroke-width:2px,color:#111827;
+
+    class prepare,mark_retrieval,build_context,mark_compute,verify,synthesize b;
+    class retrieve,table_cards,table_ir a;
+    class compute,query_spec,compute_result c;
+    class route_retrieval,route_verify decision;
+    class start,end_node terminal;
+      </pre>
+      <p class="note">
+        讲组会时可以强调：A/C 只实现自己的节点能力，外层是否重试、回到哪里、什么时候结束，由 B 的 MainAgent 控制。
+      </p>
+    </section>
+
+    <section>
+      <h2>组会简化版</h2>
+      <pre class="mermaid">
+flowchart LR
+    q([用户问题])
+    main["B MainAgent&lt;br/&gt;状态 路由 重试 校验"]
+    rag["A RAG 召回&lt;br/&gt;返回 TableCard 和 TableIR"]
+    context["B 构造上下文&lt;br/&gt;RAGContext"]
+    subagent["C ReAct 计算子 Agent&lt;br/&gt;返回 ComputeResult"]
+    check{"B 校验结果"}
+    answer([最终答案])
+
+    q --> main
+    main --> rag
+    rag --> context
+    context --> subagent
+    subagent --> check
+    check -->|"可信"| answer
+    check -->|"召回不准"| rag
+    check -->|"计算失败"| subagent
+    check -->|"超出重试"| answer
+
+    classDef b fill:#eef2ff,stroke:#4f46e5,stroke-width:2px,color:#111827;
+    classDef a fill:#ecfdf5,stroke:#16a34a,stroke-width:2px,color:#111827;
+    classDef c fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#111827;
+    classDef decision fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#111827;
+    classDef terminal fill:#f8fafc,stroke:#334155,stroke-width:2px,color:#111827;
+
+    class main,context b;
+    class rag a;
+    class subagent c;
+    class check decision;
+    class q,answer terminal;
+      </pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: "default",
+      securityLevel: "loose",
+      flowchart: {
+        curve: "basis",
+        htmlLabels: true
+      }
+    });
+  </script>
+</body>
+</html>
