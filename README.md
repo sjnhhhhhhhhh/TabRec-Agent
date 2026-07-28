@@ -4,18 +4,17 @@ TabRec Agent 是一个面向 Excel 知识库的检索与分析系统。用户提
 
 当前版本适合组内联调和结题 Demo，支持查询、比较、统计计算、总结分析和图表生成。原始 Excel 只读，不会被 Agent 修改。
 
-> 当前开发分支：`feature/spreadsheet-explorer-subagent`
+> 当前稳定分支：`release/v4-stable`
 
 ## 先看这里
 
-- [当前 V5 LangGraph 与 Spreadsheet Explorer 架构流程图](docs/当前V5-LangGraph与SpreadsheetExplorer架构流程图.html)
+- [当前 V4 LangGraph 架构详细流程图](docs/当前V4-LangGraph架构详细流程图.html)
 - [MiMoTable Benchmark 运行说明](benchmark/README.md)
-- [Spreadsheet Explorer Subagent 说明](docs/Spreadsheet-Explorer-Subagent.md)
 
 HTML 流程图需要用浏览器打开。macOS 可以执行：
 
 ```bash
-open docs/当前V5-LangGraph与SpreadsheetExplorer架构流程图.html
+open docs/当前V4-LangGraph架构详细流程图.html
 ```
 
 ## 项目结构
@@ -31,12 +30,10 @@ TabRec-agent/
 │   ├── schemas.py                 # 前后端、RAG、Agent 数据契约
 │   ├── plan_validation.py         # QuerySpec 结构校验与置信度
 │   ├── nodes/                     # 检索、规划、执行、校验、生成、审查节点
-│   ├── exploration/               # Spreadsheet Explorer 独立子图
 │   ├── integrations/
 │   │   ├── mimo_rag.py            # 算法检索模块 Adapter
 │   │   ├── header_parser.py       # 混合表头解析与缓存
 │   │   └── qwen_planner.py        # Qwen Planner / Synthesizer / Reviewer
-│   └── skills/                    # Explorer 独立提示词
 ├── tests/                         # 不调用真实付费模型的单元与图测试
 ├── benchmark/                     # MiMoTable 适配、运行、评分与报告
 ├── docs/                          # 架构图、复盘和产品文档
@@ -251,24 +248,21 @@ MainAgent 使用 LangGraph 管理完整状态：
 → Planner 生成 QuerySpec
 → 结构校验与置信度判断
 → 高置信度：直接执行 pandas 工具
-→ 低置信度：调用 Spreadsheet Explorer 子图
+→ 低置信度：MainAgent 局部 ReAct 探索并按需重规划
 → verify
 → synthesize
 → output review
 → 最终答案、证据、图表和性能指标
 ```
 
-Spreadsheet Explorer 有独立 State 和提示词，可调用：
+局部 ReAct 由 MainAgent 按需调用：
 
-- `inspect_region`
+- `inspect_table`
 - `search_cells`
-- `render_region`
-- `visual_inspect`
-- `finish`
+- `replan`
+- 确定性执行工具
 
-它目前在主 Planner 产生首版 `QuerySpec` 后按需触发。Explorer 返回结构化 `ExplorationReport`，MainAgent 再决定保持计划、重新规划或要求澄清。
-
-当前已知边界：Explorer 的表头发现尚未直接写回持久化 `TableIR`，全局 `replan` 的权限仍需收紧。最新 Benchmark 表明 V4 稳定控制流版仍是更好的指标基线，V5 Explorer 版主要用于继续验证复杂表格探索能力。
+Planner 首先基于完整列名和候选表生成稳定 `QuerySpec`。当计划置信度不足、表头解析有异常或执行失败时，MainAgent 才进入局部 ReAct；工具观察会写回同一个 `AgentState`，随后可保持原计划、补充证据或重新规划。这个版本是当前 60 条四任务验证集表现最好的稳定基线。
 
 ## 关键配置
 
@@ -281,8 +275,6 @@ Spreadsheet Explorer 有独立 State 和提示词，可调用：
 | `TABREC_PLANNER_MODEL` | `qwen-plus` | Planner、生成和审查模型 |
 | `TABREC_HEADER_PARSER_MODE` | `hybrid` | `rule` 可关闭模型表头解析 |
 | `TABREC_HEADER_MODEL` | `qwen-turbo` | 异常表头辅助模型 |
-| `TABREC_EXPLORER_MODEL` | `qwen-plus` | Spreadsheet Explorer 决策模型 |
-| `TABREC_VISION_MODEL` | `qwen-vl-plus` | 必要时的表格区域视觉检查模型 |
 | `TABREC_MAX_TABLE_ROWS` | `5000` | 单张表最多物化行数 |
 | `PORT` | `5002` | HTTP 服务端口 |
 
@@ -300,7 +292,7 @@ pytest -q
 python main.py --mode react --input examples/mock_input.json
 ```
 
-`subagent` 和 `direct` 是历史兼容参数，目前都会映射到同一个 MainAgent 主图；不要用它们判断当前是否启用了 Spreadsheet Explorer。
+`subagent` 和 `direct` 是历史兼容参数，目前都会映射到同一个 MainAgent 主图。
 
 ## Benchmark
 

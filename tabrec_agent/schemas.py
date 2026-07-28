@@ -23,12 +23,6 @@ class MainAgentConfig(BaseModel):
     graph_recursion_limit: int = Field(default=80, ge=10, le=1000)
     llm_max_calls_per_run: int | None = Field(default=None, ge=1)
     exploration_confidence_threshold: float = 0.6
-    enable_spreadsheet_explorer: bool = True
-    explorer_max_steps: int = Field(default=3, ge=1, le=8)
-    explorer_render_max_calls: int = Field(default=1, ge=0, le=3)
-    explorer_model: str = "qwen-plus"
-    vision_model: str = "qwen-vl-plus"
-    enable_visual_exploration: bool = True
     enable_llm_synthesis: bool = True
     enable_llm_review: bool = True
 
@@ -201,48 +195,6 @@ class ToolObservation(BaseModel):
     success: bool
     message: str
     data: dict[str, Any] = Field(default_factory=dict)
-
-
-class ExplorerAction(BaseModel):
-    tool_name: Literal[
-        "inspect_region",
-        "search_cells",
-        "render_region",
-        "visual_inspect",
-        "finish",
-    ]
-    rationale: str
-    args: dict[str, Any] = Field(default_factory=dict)
-
-
-class ExplorerObservation(BaseModel):
-    tool_name: str
-    success: bool
-    message: str
-    data: dict[str, Any] = Field(default_factory=dict)
-
-
-class ExplorationRequest(BaseModel):
-    user_query: str
-    candidate_tables: list[TableIR]
-    current_query_spec: QuerySpec | None = None
-    parser_issues: list[str] = Field(default_factory=list)
-    validation_issues: list[str] = Field(default_factory=list)
-    previous_observations: list[ToolObservation] = Field(default_factory=list)
-    repair_feedback: str = ""
-
-
-class ExplorationReport(BaseModel):
-    status: Literal["resolved", "clarify", "unresolved"]
-    recommended_action: Literal["keep_plan", "replan", "clarify"]
-    target_table_indices: list[int] = Field(default_factory=list)
-    suggested_header_plan: dict[str, Any] | None = None
-    suggested_query_spec_patch: dict[str, Any] = Field(default_factory=dict)
-    premise_conflict: str | None = None
-    evidence: list[dict[str, Any]] = Field(default_factory=list)
-    used_visual_inspection: bool = False
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    reason: str = ""
 
 
 class CellCitation(BaseModel):

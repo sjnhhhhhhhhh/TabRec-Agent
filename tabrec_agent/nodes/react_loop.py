@@ -17,8 +17,6 @@ from tabrec_agent.schemas import (
     AgentTraceStep,
     CellCitation,
     ComputeResult,
-    ExplorationRequest,
-    ExplorationReport,
     QuerySpec,
     ReActAction,
     TaskRoute,
@@ -69,7 +67,6 @@ def plan_react_action(state: AgentState) -> dict:
             ]
 
     review = state.get("artifact_review")
-    explorer_replan_applied = _explorer_replan_applied(state)
     if (
         state.get("repair_feedback")
         and review is not None
@@ -79,33 +76,8 @@ def plan_react_action(state: AgentState) -> dict:
             tool_name="replan",
             rationale=state["repair_feedback"],
         )
-    elif (
-        explorer_replan_applied
-        and spec.confidence
-        < (config.exploration_confidence_threshold if config else 0.6)
-    ):
-        report = state.get("exploration_report")
-        action = ReActAction(
-            tool_name="ask_clarification",
-            rationale="Exploration and one replan could not produce a reliable plan.",
-            args={
-                "question": (
-                    report.premise_conflict
-                    if report and report.premise_conflict
-                    else report.reason
-                    if report
-                    else "当前表格仍无法唯一确定问题，请补充对象、字段或时间范围。"
-                )
-            },
-        )
     elif _needs_exploration(decision_state, spec):
-        if config and config.enable_spreadsheet_explorer:
-            action, exploration_error, explorer_updates = (
-                _run_spreadsheet_explorer_action(decision_state, spec)
-            )
-            updates.update(explorer_updates)
-        else:
-            action, exploration_error = _choose_exploration_action(decision_state, spec)
+        action, exploration_error = _choose_exploration_action(decision_state, spec)
         action = _normalize_execution_action(action, spec)
         if exploration_error:
             updates["errors"] = [
@@ -203,16 +175,15 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
         return True
     if spec.operation == "clarify" or spec.confidence < threshold:
         return True
-    if state.get("exploration_report") is None:
-        target_indices = spec.target_table_indices or [spec.target_table_index]
-        for index in target_indices:
-            if not isinstance(index, int) or not 0 <= index < len(state.get("retrieved_tables", [])):
-                continue
-            parser_issues = state["retrieved_tables"][index].metadata.get(
-                "parser_issues", []
-            )
-            if parser_issues:
-                return True
+    target_indices = spec.target_table_indices or [spec.target_table_index]
+    for index in target_indices:
+        if not isinstance(index, int) or not 0 <= index < len(state.get("retrieved_tables", [])):
+            continue
+        parser_issues = state["retrieved_tables"][index].metadata.get(
+            "parser_issues", []
+        )
+        if parser_issues:
+            return True
     failed = [
         item
         for item in state.get("tool_observations", [])
@@ -221,112 +192,6 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
         and not item.success
     ]
     return bool(failed)
-
-
-def _explorer_replan_applied(state: AgentState) -> bool:
-    observations = state.get("tool_observations", [])
-    explorer_index = next(
-        (
-            index
-            for index in range(len(observations) - 1, -1, -1)
-            if observations[index].tool_name == "spreadsheet_explorer"
-        ),
-        None,
-    )
-    if explorer_index is None:
-        return False
-    return any(
-        item.tool_name == "replan"
-        for item in observations[explorer_index + 1 :]
-    )
-
-
-def _run_spreadsheet_explorer_action(
-    state: AgentState,
-    spec: QuerySpec,
-) -> tuple[ReActAction, str | None, dict[str, Any]]:
-    from tabrec_agent.exploration import run_spreadsheet_explorer
-
-    parser_issues = []
-    for index, table in enumerate(state.get("retrieved_tables", [])):
-        parser_issues.extend(
-            f"table[{index}]:{issue}"
-            for issue in table.metadata.get("parser_issues", [])
-        )
-    request = ExplorationRequest(
-        user_query=state["input"].user_query,
-        candidate_tables=state.get("retrieved_tables", []),
-        current_query_spec=spec,
-        parser_issues=parser_issues,
-        validation_issues=spec.validation_issues,
-        previous_observations=state.get("tool_observations", []),
-        repair_feedback=state.get("repair_feedback", ""),
-    )
-    try:
-        report, explorer_observations, explorer_errors = run_spreadsheet_explorer(
-            request,
-            state["config"],
-        )
-    except Exception as error:  # noqa: BLE001
-        return _fallback_exploration_action(state, spec), str(error), {}
-
-    main_observation = ToolObservation(
-        tool_name="spreadsheet_explorer",
-        success=report.status == "resolved",
-        message=report.reason,
-        data={
-            "report": report.model_dump(),
-            "subagent_observations": [
-                item.model_dump() for item in explorer_observations
-            ],
-        },
-    )
-    updates: dict[str, Any] = {
-        "exploration_report": report,
-        "explorer_observations": explorer_observations,
-        "tool_observations": [
-            *state.get("tool_observations", []),
-            main_observation,
-        ],
-        "route_history": [
-            *state.get("route_history", []),
-            f"spreadsheet_explorer:{report.recommended_action}",
-        ],
-    }
-    if explorer_errors:
-        updates["errors"] = [
-            *state.get("errors", []),
-            *[
-                AgentError(
-                    node="spreadsheet_explorer",
-                    message=message,
-                    detail={"fallback": report.recommended_action},
-                )
-                for message in explorer_errors
-            ],
-        ]
-    return _action_from_exploration_report(state, spec, report), None, updates
-
-
-def _action_from_exploration_report(
-    state: AgentState,
-    spec: QuerySpec,
-    report: ExplorationReport,
-) -> ReActAction:
-    if report.recommended_action == "clarify":
-        question = report.premise_conflict or report.reason
-        return ReActAction(
-            tool_name="ask_clarification",
-            rationale=report.reason,
-            args={"question": question},
-        )
-    if report.recommended_action == "replan":
-        return ReActAction(
-            tool_name="replan",
-            rationale=report.reason,
-            args={"exploration_report": report.model_dump()},
-        )
-    return _default_action_for_spec(state, spec)
 
 
 def _choose_exploration_action(
