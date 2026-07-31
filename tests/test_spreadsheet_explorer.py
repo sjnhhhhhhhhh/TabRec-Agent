@@ -325,6 +325,42 @@ def test_inline_explorer_keeps_raw_observation_in_main_agent_state(tmp_path):
     )
 
 
+def test_repeated_identical_region_inspection_cannot_consume_another_step(
+    tmp_path,
+):
+    import tabrec_agent.exploration.graph as explorer_graph
+
+    _, table = _workbook(tmp_path)
+    request = _request(table)
+    state = {
+        "request": request,
+        "config": MainAgentConfig(
+            planner_provider="rule",
+            enable_visual_exploration=False,
+        ),
+        "observations": [
+            ExplorerObservation(
+                tool_name="inspect_region",
+                success=True,
+                message="Inspected A1:C4.",
+                data={"range": "A1:C4"},
+            )
+        ],
+        "render_count": 0,
+    }
+
+    normalized = explorer_graph._normalize_action(
+        ExplorerAction(
+            tool_name="inspect_region",
+            rationale="Inspect the same region again.",
+            args={"table_index": 0},
+        ),
+        state,
+    )
+
+    assert normalized.tool_name == "finish"
+
+
 def test_visual_uncertainty_forces_inspect_render_visual_sequence(
     tmp_path,
     monkeypatch,

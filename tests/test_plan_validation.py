@@ -185,6 +185,55 @@ def test_compare_dataframe_plan_does_not_require_legacy_grouping_shape():
     assert assessed.confidence == 0.96
 
 
+def test_compare_difference_with_dataframe_steps_still_requires_periods():
+    assessed = assess_query_spec(
+        "2023年1月1日相比2022年1月1日增加了多少？",
+        QuerySpec.model_validate(
+            {
+                "operation": "compare",
+                "aggregation": "difference",
+                "confidence": 0.98,
+                "dataframe_steps": [
+                    {
+                        "type": "filter",
+                        "column": "月份",
+                        "operator": "in",
+                        "value": ["1月", "2月"],
+                    },
+                    {
+                        "type": "select",
+                        "columns": ["月份", "销售额"],
+                    },
+                ],
+            }
+        ),
+        [_table()],
+    )
+
+    assert assessed.validation_checks["comparison_periods_present"] is False
+    assert assessed.confidence < 0.6
+
+
+def test_single_table_period_difference_is_a_valid_compare_shape():
+    assessed = assess_query_spec(
+        "2月相比1月增加了多少？",
+        QuerySpec(
+            operation="compare",
+            x_column="月份",
+            value_column="销售额",
+            aggregation="difference",
+            baseline_period="1月",
+            target_period="2月",
+            confidence=0.96,
+        ),
+        [_table()],
+    )
+
+    assert assessed.validation_checks["comparison_shape_present"] is True
+    assert assessed.validation_issues == []
+    assert assessed.confidence == 0.96
+
+
 def test_explicit_top_k_and_year_boundary_must_be_preserved():
     table = _table().model_copy(
         update={

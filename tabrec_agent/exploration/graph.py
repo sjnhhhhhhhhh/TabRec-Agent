@@ -349,6 +349,29 @@ def _normalize_action(
             rationale="Inspect the source used range and coordinate axes before any conclusion.",
             args={"table_index": _target_index(state["request"])},
         )
+    if action.tool_name == "inspect_region" and inspected:
+        requested_range = str(action.args.get("range") or "").strip()
+        previous_ranges = {
+            str(item.data.get("range") or "").strip()
+            for item in observations
+            if item.tool_name == "inspect_region" and item.success
+        }
+        repeated_range = not requested_range or requested_range in previous_ranges
+        if repeated_range and visual_required and not rendered:
+            return ExplorerAction(
+                tool_name="render_region",
+                rationale=(
+                    "The same structured region was already inspected; render once "
+                    "instead of repeating a no-progress inspection."
+                ),
+                args={"table_index": _target_index(state["request"])},
+            )
+        if repeated_range:
+            return ExplorerAction(
+                tool_name="finish",
+                rationale="The same region was already inspected without new evidence.",
+                args=_default_report(state).model_dump(),
+            )
     if action.tool_name == "finish" and visual_required and inspected:
         if (
             not rendered

@@ -17,13 +17,16 @@ def review_output(state: AgentState) -> dict:
     config = state.get("config")
     is_mock = state["input"].index_name.startswith("mock")
 
-    deterministic_total = _is_deterministic_numeric_total(state)
+    deterministic_result = (
+        _is_deterministic_numeric_total(state)
+        or _is_deterministic_period_comparison(state)
+    )
     if (
         not issues
         and config
         and config.enable_llm_review
         and not is_mock
-        and not deterministic_total
+        and not deterministic_result
     ):
         try:
             llm_review = _llm_review(state)
@@ -92,6 +95,8 @@ def prepare_output_repair(state: AgentState) -> dict:
         "verification": None,
         "final_answer": None,
         "pending_action": None,
+        "exploration_report": None,
+        "explorer_observations": [],
         "tool_observations": preserved_observations,
         "route_history": [
             *state.get("route_history", []),
@@ -414,6 +419,56 @@ def _is_deterministic_numeric_total(state: AgentState) -> bool:
     if len(columns) != 1 or len(rows) <= 1:
         return False
     return all(_as_number(row.get(columns[0])) is not None for row in rows)
+
+
+def _is_deterministic_period_comparison(state: AgentState) -> bool:
+    spec = state.get("query_spec")
+    result = state.get("compute_result")
+    if (
+        not spec
+        or spec.operation not in {"compare", "calculate"}
+        or spec.aggregation not in {"growth", "difference", "ratio"}
+        or not spec.baseline_period
+        or not spec.target_period
+        or spec.validation_issues
+        or result is None
+        or not result.success
+        or _as_number(result.value) is None
+    ):
+        return False
+
+    query = state["input"].user_query.lower()
+    percentage_requested = any(
+        token in query
+        for token in (
+            "%",
+            "percent",
+            "percentage",
+            "growth rate",
+            "增长率",
+            "增幅",
+            "百分比",
+        )
+    )
+    ratio_requested = any(
+        token in query for token in ("ratio", "倍", "比值", "比例")
+    )
+    expected = "ratio" if ratio_requested else "growth" if percentage_requested else "difference"
+    if spec.aggregation != expected:
+        return False
+
+    observation = _latest_execution_observation(state)
+    data = observation.data if observation else {}
+    result_rows = data.get("result_rows") or data.get("evidence_rows") or []
+    return bool(
+        observation
+        and observation.tool_name == "run_calculation"
+        and observation.success
+        and data.get("operation") == spec.aggregation
+        and data.get("rows_used", 0) >= 2
+        and len(result_rows) >= 2
+        and len(result.cited_cells) >= 2
+    )
 
 
 def _truncate(value: Any, limit: int = 7000) -> Any:

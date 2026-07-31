@@ -1205,6 +1205,251 @@ def test_qwen_planner_emits_extrema_compare_plan_with_entity_columns(monkeypatch
     assert spec.confidence == 0.95
 
 
+def test_qwen_planner_merges_alternative_equalities_on_one_column(monkeypatch):
+    table = _table(
+        "ledger",
+        [
+            {"Date": "2022/1/1", "ExpenditureAmount": 1100},
+            {"Date": "2023/1/1", "ExpenditureAmount": 1510.61},
+        ],
+        ["Date", "ExpenditureAmount"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "compare",
+          "aggregation": "difference",
+          "target_period": "2023/1/1",
+          "baseline_period": "2022/1/1",
+          "filter_conditions": [
+            {"column": "Date", "operator": "==", "value": "2022/1/1", "match_mode": "date"},
+            {"column": "Date", "operator": "==", "value": "2023/1/1", "match_mode": "date"}
+          ],
+          "dataframe_steps": [
+            {"type": "select", "columns": ["Date", "ExpenditureAmount"]}
+          ],
+          "confidence": 0.95
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "How much did expenditure increase?",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="compare",
+    )
+
+    assert spec.filter_conditions == [
+        {
+            "column": "Date",
+            "operator": "in",
+            "value": ["2022/1/1", "2023/1/1"],
+            "match_mode": "date",
+        }
+    ]
+    assert spec.dataframe_steps == []
+
+
+def test_qwen_planner_drops_invalid_dataframe_metrics_for_period_difference(
+    monkeypatch,
+):
+    table = _table(
+        "ledger",
+        [
+            {"Date": "2022/1/1", "ExpenditureAmount": 1100},
+            {"Date": "2023/1/1", "ExpenditureAmount": 1510.61},
+        ],
+        ["Date", "ExpenditureAmount"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "compare",
+          "aggregation": "difference",
+          "target_period": "2023/1/1",
+          "baseline_period": "2022/1/1",
+          "filter_conditions": [
+            {
+              "column": "Date",
+              "operator": "in",
+              "value": ["2022/1/1", "2023/1/1"],
+              "match_mode": "date"
+            }
+          ],
+          "dataframe_steps": [
+            {
+              "type": "aggregate",
+              "metrics": [
+                {
+                  "name": "increase",
+                  "operator": "difference",
+                  "column": "ExpenditureAmount"
+                }
+              ]
+            }
+          ],
+          "confidence": 0.94
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "How much did expenditure increase from 2022 to 2023?",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="compare",
+    )
+
+    assert spec.aggregation == "difference"
+    assert spec.baseline_period == "2022/1/1"
+    assert spec.target_period == "2023/1/1"
+    assert spec.x_column == "Date"
+    assert spec.value_column == "ExpenditureAmount"
+    assert spec.dataframe_steps == []
+
+
+def test_qwen_planner_repairs_nullable_select_limit(monkeypatch):
+    table = _table(
+        "projects",
+        [{"项目": "运输机器人", "数量": "230套"}],
+        ["项目", "数量"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "lookup",
+          "answer_columns": ["项目", "数量"],
+          "dataframe_steps": [
+            {
+              "type": "select",
+              "columns": ["项目", "数量"],
+              "limit": null
+            }
+          ],
+          "confidence": 0.9
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "列出项目和数量",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="lookup",
+    )
+
+    assert spec.dataframe_steps[0].limit == 20
+
+
+def test_qwen_planner_repairs_single_item_top_level_group_by(monkeypatch):
+    table = _table(
+        "projects",
+        [
+            {"项目名称": "运输机器人", "数量": "230套"},
+            {"项目名称": "整车手板", "数量": "90套"},
+        ],
+        ["项目名称", "数量"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "calculate",
+          "group_by": ["项目名称"],
+          "value_column": "数量",
+          "aggregation": "max",
+          "confidence": 0.91
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "哪个项目的数量最多？",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="calculate",
+    )
+
+    assert spec.group_by == "项目名称"
+    assert spec.planner == "dashscope:qwen-plus"
+
+
+def test_qwen_planner_uses_numeric_rank_for_values_with_units(monkeypatch):
+    table = _table(
+        "projects",
+        [
+            {"项目": "整车手板", "数量": "90套"},
+            {"项目": "运输机器人", "数量": "230套"},
+            {"项目": "巡检机器人", "数量": "100套"},
+        ],
+        ["项目", "数量"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "compare",
+          "answer_columns": ["项目", "数量"],
+          "dataframe_steps": [
+            {
+              "type": "rank",
+              "by": "数量",
+              "order": "desc",
+              "limit": 1,
+              "keep_ties": true,
+              "normalize": "text"
+            },
+            {
+              "type": "select",
+              "columns": ["项目", "数量"]
+            }
+          ],
+          "confidence": 0.94
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "哪个项目的数量最多？",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="compare",
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="哪个项目的数量最多？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert spec.dataframe_steps[0].normalize == "number"
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"项目": "运输机器人", "数量": "230套"}
+    ]
+
+
 def test_qwen_planner_completes_rank_only_plan_with_select(monkeypatch):
     table = _table(
         "scores",

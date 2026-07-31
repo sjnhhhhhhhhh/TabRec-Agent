@@ -36,7 +36,7 @@ class InputPayload(BaseModel):
 
 class MainAgentConfig(BaseModel):
     max_retries: int = 2
-    react_max_steps: int = 6
+    react_max_steps: int = 8
     output_review_max_steps: int = 2
     compute_max_steps: int = 6
     planner_provider: Literal["auto", "dashscope", "rule"] = "auto"

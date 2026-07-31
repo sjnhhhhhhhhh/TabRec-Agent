@@ -1,4 +1,5 @@
 from tabrec_agent.main_agent import MainAgent
+from tabrec_agent.nodes.route_intent import route_intent
 from tabrec_agent.schemas import InputPayload
 
 
@@ -32,6 +33,14 @@ def test_mock_graph_runs_end_to_end():
         "execute_action:run_calculation",
         "output_review_step_1",
     ]
+
+
+def test_project_quantity_extrema_is_not_misread_as_table_purpose():
+    result = route_intent(
+        {"input": InputPayload(user_query="哪个项目的数量是最多的？")}
+    )
+
+    assert result["task_route"].operation == "calculate"
 
 
 def test_visualize_graph_uses_chart_action():

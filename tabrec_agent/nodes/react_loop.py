@@ -103,6 +103,14 @@ def plan_react_action(state: AgentState) -> dict:
             tool_name="replan",
             rationale=state["repair_feedback"],
         )
+    elif _needs_direct_plan_repair(state, spec):
+        action = ReActAction(
+            tool_name="replan",
+            rationale=(
+                "Repair the executable plan without re-inspecting the workbook. "
+                + " ".join(spec.validation_issues)
+            ).strip(),
+        )
     elif explorer_was_used and (
         (
             state.get("exploration_report") is not None
@@ -398,6 +406,32 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
         and not item.success
     ]
     return bool(failed)
+
+
+def _needs_direct_plan_repair(state: AgentState, spec: QuerySpec) -> bool:
+    config = state.get("config")
+    if (
+        state["input"].index_name.startswith("mock")
+        or not config
+        or config.planner_provider == "rule"
+    ):
+        return False
+    repair_checks = {
+        "pandas_sandbox_code_valid",
+        "comparison_periods_present",
+        "periods_present",
+        "comparison_dataframe_steps_valid",
+        "dataframe_steps_valid",
+    }
+    if any(
+        check in spec.validation_checks and not spec.validation_checks[check]
+        for check in repair_checks
+    ):
+        return True
+    return any(
+        item.tool_name == "run_pandas_sandbox" and not item.success
+        for item in state.get("tool_observations", [])[-2:]
+    )
 
 
 def _explorer_was_used(state: AgentState) -> bool:
@@ -1164,7 +1198,21 @@ def _search_cells(state: AgentState, action: ReActAction) -> dict:
 def _replan(state: AgentState, action: ReActAction) -> dict:
     previous_spec = state.get("query_spec")
     try:
-        candidate, planner_error = _create_query_spec({**state, "query_spec": None})
+        repair_feedback = " ".join(
+            value
+            for value in (
+                state.get("repair_feedback", ""),
+                action.rationale,
+            )
+            if value
+        )
+        candidate, planner_error = _create_query_spec(
+            {
+                **state,
+                "query_spec": None,
+                "repair_feedback": repair_feedback,
+            }
+        )
     except Exception as error:  # noqa: BLE001
         return _failed_tool(
             state,
@@ -1173,8 +1221,13 @@ def _replan(state: AgentState, action: ReActAction) -> dict:
             {},
         )
 
+    candidate_is_better = bool(
+        previous_spec
+        and len(candidate.validation_issues) < len(previous_spec.validation_issues)
+    )
     keep_previous = bool(
         previous_spec
+        and not candidate_is_better
         and (
             planner_error
             or candidate.confidence < 0.6
@@ -2593,10 +2646,10 @@ def _generate_chart(state: AgentState, action: ReActAction) -> dict:
 
 
 def _execute_compare(state: AgentState, spec: QuerySpec) -> dict:
-    if spec.dataframe_steps:
-        return _execute_dataframe_calculation(state, state["pending_action"], spec)
     if spec.aggregation in {"growth", "difference", "ratio"}:
         return _run_calculation(state, state["pending_action"])
+    if spec.dataframe_steps:
+        return _execute_dataframe_calculation(state, state["pending_action"], spec)
 
     indices = spec.target_table_indices or [spec.target_table_index]
     indices = [
@@ -3237,7 +3290,15 @@ def _numeric_series(series: pd.Series) -> pd.Series:
         .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
         .str.strip()
     )
-    return pd.to_numeric(cleaned, errors="coerce")
+    numeric = pd.to_numeric(cleaned, errors="coerce")
+    # Accept a single numeric value followed by a textual unit (for example
+    # "230套" or "20.748 kg/m"). Composite dimensions and dates still fail
+    # because their suffix contains another digit or starts with an operator.
+    unit_values = cleaned.str.extract(
+        r"^([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*[^\d+\-.,/×xX*].*$",
+        expand=False,
+    )
+    return numeric.fillna(pd.to_numeric(unit_values, errors="coerce"))
 
 
 def _comparison_numeric_series(series: pd.Series) -> pd.Series:
@@ -3290,10 +3351,18 @@ def _as_date(value: Any) -> Any | None:
 def _as_number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
+    cleaned = str(value).replace(",", "").replace("%", "").strip()
+    parenthesized = re.fullmatch(r"\((.*)\)", cleaned)
+    if parenthesized:
+        cleaned = f"-{parenthesized.group(1)}"
     try:
-        return float(str(value).replace(",", "").replace("%", "").strip())
+        return float(cleaned)
     except (TypeError, ValueError):
-        return None
+        match = re.fullmatch(
+            r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*[^\d+\-.,/×xX*].*",
+            cleaned,
+        )
+        return float(match.group(1)) if match else None
 
 
 def _pick_numeric_column(frame: pd.DataFrame) -> str | None:

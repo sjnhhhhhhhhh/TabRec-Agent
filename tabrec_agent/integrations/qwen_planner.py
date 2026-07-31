@@ -94,6 +94,15 @@ def plan_query(
     ):
         if raw_plan.get(field) is None:
             raw_plan[field] = []
+    raw_group_by = raw_plan.get("group_by")
+    if isinstance(raw_group_by, list):
+        # QuerySpec's simple structured path supports one group key. Models
+        # sometimes copy DataFrameAggregateStep's list-shaped group_by here.
+        raw_plan["group_by"] = (
+            str(raw_group_by[0]).strip()
+            if len(raw_group_by) == 1 and str(raw_group_by[0]).strip()
+            else None
+        )
     if raw_plan.get("execution_strategy") == "pandas_sandbox" or str(
         raw_plan.get("pandas_code") or ""
     ).strip():
@@ -101,6 +110,12 @@ def plan_query(
         # populate both branches despite the skill; discard the inactive branch
         # before discriminated-union validation.
         raw_plan["dataframe_steps"] = []
+    else:
+        _recover_period_plan_fields(raw_plan)
+        raw_plan["dataframe_steps"] = _normalize_raw_dataframe_steps(
+            raw_plan.get("dataframe_steps"),
+            aggregation=str(raw_plan.get("aggregation") or "none"),
+        )
     raw_plan["source_candidate_table_ids"] = _normalize_source_candidate_ids(
         raw_plan.get("source_candidate_table_ids"),
         tables,
@@ -812,6 +827,10 @@ def _normalize_plan(
         plan.dataframe_steps,
         table.columns,
     )
+    plan.dataframe_steps = _normalize_rank_modes(
+        plan.dataframe_steps,
+        table,
+    )
     if plan.dataframe_steps and plan.dataframe_steps[-1].type not in {
         "aggregate",
         "select",
@@ -834,7 +853,7 @@ def _normalize_plan(
         operator = condition.get("operator", "==")
         if column and operator in {"==", "!=", "contains", ">", ">=", "<", "<=", "in"}:
             conditions.append({**condition, "column": column, "operator": operator})
-    plan.filter_conditions = conditions
+    plan.filter_conditions = _merge_same_column_equalities(conditions)
     plan.target_table_ids = [
         tables[index].table_id for index in plan.target_table_indices
     ]
@@ -860,6 +879,147 @@ def _strip_code_fences(value: str) -> str:
     text = str(value or "").strip()
     match = re.fullmatch(r"```(?:python)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
     return match.group(1).strip() if match else text
+
+
+def _normalize_raw_dataframe_steps(
+    steps: Any,
+    *,
+    aggregation: str,
+) -> list[dict[str, Any]]:
+    """Repair harmless schema drift before discriminated-union validation."""
+
+    if aggregation in {"growth", "difference", "ratio"}:
+        # These operations use the dedicated period executor. A model-generated
+        # aggregate operator such as "difference" is not a valid DataFrame metric.
+        return []
+    if not isinstance(steps, list):
+        return []
+
+    operator_aliases = {
+        "==": "eq",
+        "!=": "ne",
+        ">": "gt",
+        ">=": "gte",
+        "<": "lt",
+        "<=": "lte",
+    }
+    valid_derive = {
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "is_null",
+        "not_null",
+    }
+    valid_filter = {
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "in",
+        "truthy",
+        "falsy",
+    }
+    valid_aggregate = {"count", "sum", "mean", "min", "max", "nunique"}
+    normalized: list[dict[str, Any]] = []
+    for raw_step in steps:
+        if not isinstance(raw_step, dict):
+            continue
+        step = dict(raw_step)
+        step_type = step.get("type")
+        if step_type == "derive":
+            operator = operator_aliases.get(step.get("operator"), step.get("operator"))
+            if operator not in valid_derive:
+                continue
+            step["operator"] = operator
+        elif step_type == "filter":
+            operator = operator_aliases.get(step.get("operator"), step.get("operator"))
+            if operator not in valid_filter:
+                continue
+            step["operator"] = operator
+        elif step_type == "aggregate":
+            metrics = [
+                {**metric, "operator": str(metric.get("operator") or "")}
+                for metric in step.get("metrics", [])
+                if isinstance(metric, dict)
+                and metric.get("operator") in valid_aggregate
+            ]
+            if not metrics:
+                continue
+            step["metrics"] = metrics
+        elif step_type == "select":
+            if step.get("limit") is None:
+                step["limit"] = 20
+        elif step_type == "rank":
+            if step.get("limit") is None:
+                step["limit"] = 1
+        else:
+            continue
+        normalized.append(step)
+    return normalized
+
+
+def _recover_period_plan_fields(raw_plan: dict[str, Any]) -> None:
+    """Recover columns the model placed inside an unusable period step."""
+
+    if raw_plan.get("aggregation") not in {"growth", "difference", "ratio"}:
+        return
+    steps = raw_plan.get("dataframe_steps")
+    if not isinstance(steps, list):
+        steps = []
+
+    if not any(raw_plan.get(field) for field in ("value_column", "y_column", "metric")):
+        metric_column = next(
+            (
+                metric.get("column")
+                for step in steps
+                if isinstance(step, dict) and step.get("type") == "aggregate"
+                for metric in (step.get("metrics") or [])
+                if isinstance(metric, dict) and metric.get("column")
+            ),
+            None,
+        )
+        if metric_column:
+            raw_plan["value_column"] = metric_column
+
+    if not raw_plan.get("x_column"):
+        periods = {
+            str(value)
+            for value in (
+                raw_plan.get("baseline_period"),
+                raw_plan.get("target_period"),
+            )
+            if value not in (None, "")
+        }
+        period_column = next(
+            (
+                condition.get("column")
+                for condition in (raw_plan.get("filter_conditions") or [])
+                if isinstance(condition, dict)
+                and condition.get("column")
+                and periods.intersection(
+                    str(value)
+                    for value in (
+                        condition.get("value")
+                        if isinstance(condition.get("value"), list)
+                        else [condition.get("value")]
+                    )
+                )
+            ),
+            None,
+        )
+        if period_column:
+            raw_plan["x_column"] = period_column
 
 
 def _strip_preloaded_imports(value: str) -> str:
@@ -891,6 +1051,49 @@ def _strip_preloaded_imports(value: str) -> str:
     tree.body = filtered
     ast.fix_missing_locations(tree)
     return ast.unparse(tree)
+
+
+def _merge_same_column_equalities(
+    conditions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert alternative equality filters on one field into one OR-style `in`."""
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    passthrough: list[dict[str, Any]] = []
+    for condition in conditions:
+        if condition.get("operator") != "==":
+            passthrough.append(condition)
+            continue
+        key = (
+            str(condition.get("column") or ""),
+            str(condition.get("match_mode") or "auto"),
+        )
+        grouped.setdefault(key, []).append(condition)
+
+    merged: list[dict[str, Any]] = []
+    for items in grouped.values():
+        values = list(
+            dict.fromkeys(
+                value
+                for item in items
+                for value in (
+                    item.get("value")
+                    if isinstance(item.get("value"), list)
+                    else [item.get("value")]
+                )
+            )
+        )
+        if len(items) == 1 or len(values) <= 1:
+            merged.append(items[0])
+            continue
+        merged.append(
+            {
+                **items[0],
+                "operator": "in",
+                "value": values,
+            }
+        )
+    return [*passthrough, *merged]
 
 
 def _normalize_dataframe_steps(steps: list[Any], columns: list[str]) -> list[Any]:
@@ -980,6 +1183,36 @@ def _normalize_dataframe_steps(steps: list[Any], columns: list[str]) -> list[Any
             )
         )
     return normalized_steps
+
+
+def _normalize_rank_modes(steps: list[Any], table: TableIR) -> list[Any]:
+    normalized = []
+    for step in steps:
+        if (
+            step.type == "rank"
+            and step.normalize in {"auto", "text"}
+            and _column_has_numeric_values(table, step.by)
+        ):
+            step = step.model_copy(update={"normalize": "number"})
+        normalized.append(step)
+    return normalized
+
+
+def _column_has_numeric_values(table: TableIR, column: str) -> bool:
+    values = [
+        row.get(column)
+        for row in table.rows[:80]
+        if row.get(column) not in (None, "")
+    ]
+    if not values:
+        return False
+    numeric_like = sum(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        or bool(re.search(r"[-+]?\d+(?:\.\d+)?", str(value)))
+        for value in values
+    )
+    return numeric_like / len(values) >= 0.6
 
 
 def _match_step_column(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from tabrec_agent.nodes.react_loop import execute_react_action, plan_react_action
+from tabrec_agent.plan_validation import assess_query_spec
 from tabrec_agent.pandas_sandbox import (
     SandboxValidationError,
     run_pandas_code,
@@ -143,3 +144,40 @@ evidence = result
     assert observation.success is True
     assert observation.data["result_rows"][0]["姓名"] == "稻壳2"
     assert executed["compute_result"].cited_cells[0].row == 3
+
+
+def test_invalid_sandbox_plan_replans_before_spreadsheet_exploration():
+    table = TableIR(
+        table_id="projects",
+        workbook_id="projects.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        columns=["项目名称", "数量"],
+        rows=[{"项目名称": "运输机器人", "数量": "230套"}],
+    )
+    invalid = assess_query_spec(
+        "哪个项目的数量最多？",
+        QuerySpec(
+            operation="compare",
+            execution_strategy="pandas_sandbox",
+            pandas_code="import re\nresult = df.head(1)",
+            confidence=0.98,
+        ),
+        [table],
+    )
+    state = {
+        "input": InputPayload(user_query="哪个项目的数量最多？"),
+        "config": MainAgentConfig(planner_provider="auto"),
+        "retrieved_tables": [table],
+        "query_spec": invalid,
+        "task_route": TaskRoute(operation="compare"),
+        "tool_observations": [],
+        "route_history": [],
+        "react_step": 1,
+    }
+
+    planned = plan_react_action(state)
+
+    assert planned["pending_action"].tool_name == "replan"
+    assert "inspect_region" not in planned["route_history"]

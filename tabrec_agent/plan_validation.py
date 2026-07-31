@@ -224,13 +224,19 @@ def assess_query_spec(
             )
         else:
             value_column = spec.value_column or spec.y_column or spec.metric
-            comparison_shape_ready = len(valid_indices) >= 2 or bool(
-                spec.group_by or spec.x_column
+            period_comparison = (
+                spec.aggregation in {"growth", "difference", "ratio"}
+                and bool(spec.baseline_period and spec.target_period)
+            )
+            comparison_shape_ready = (
+                len(valid_indices) >= 2
+                or bool(spec.group_by or spec.x_column)
+                or period_comparison
             )
             check(
                 "comparison_shape_present",
                 comparison_shape_ready,
-                "比较计划既没有多张目标表，也没有分组维度。",
+                "比较计划既没有多张目标表、分组维度，也没有两个比较时间点。",
                 critical=True,
             )
             check(
@@ -246,13 +252,16 @@ def assess_query_spec(
                     "比较指标并非存在于所有目标表中。",
                     critical=True,
                 )
-            if spec.aggregation in {"growth", "difference", "ratio"}:
-                check(
-                    "comparison_periods_present",
-                    bool(spec.baseline_period and spec.target_period),
-                    "跨期比较缺少基期或目标期。",
-                    critical=True,
-                )
+        if (
+            not uses_sandbox
+            and spec.aggregation in {"growth", "difference", "ratio"}
+        ):
+            check(
+                "comparison_periods_present",
+                bool(spec.baseline_period and spec.target_period),
+                "跨期比较缺少基期或目标期。",
+                critical=True,
+            )
     elif operation == "summarize":
         check(
             "summary_focus_present",

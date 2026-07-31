@@ -43,12 +43,16 @@ def test_output_repair_preserves_the_last_valid_plan():
                 repair_target="explore",
             ),
             "query_spec": spec,
+            "exploration_report": object(),
+            "explorer_observations": [object()],
             "tool_observations": [],
             "route_history": [],
         }
     )
 
     assert "query_spec" not in repaired
+    assert repaired["exploration_report"] is None
+    assert repaired["explorer_observations"] == []
 
 
 def test_output_review_trusts_deterministic_total_without_llm_override(monkeypatch):
@@ -80,6 +84,76 @@ def test_output_review_trusts_deterministic_total_without_llm_override(monkeypat
                         "answer_columns": ["Quantity"],
                         "answer_rows": [{"Quantity": 9}, {"Quantity": 8}],
                         "matched_rows_full": [{"Quantity": 9}, {"Quantity": 8}],
+                    },
+                )
+            ],
+            "review_step": 1,
+        }
+    )
+
+    assert result["artifact_review"].passed is True
+
+
+def test_output_review_trusts_verified_period_difference_without_llm_override(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "tabrec_agent.nodes.output_review._llm_review",
+        lambda _state: (_ for _ in ()).throw(AssertionError("must not call LLM")),
+    )
+    result = review_output(
+        {
+            "input": InputPayload(
+                user_query=(
+                    "How much did the expenditure amount increase on January 1, "
+                    "2023, compared to January 1, 2022?"
+                ),
+                index_name="benchmark",
+            ),
+            "config": MainAgentConfig(enable_llm_review=True),
+            "retrieval_hits": [object()],
+            "query_spec": QuerySpec(
+                operation="compare",
+                x_column="Date",
+                value_column="ExpenditureAmount",
+                aggregation="difference",
+                baseline_period="2022/1/1",
+                target_period="2023/1/1",
+            ),
+            "compute_result": ComputeResult(
+                value=410.61,
+                success=True,
+                cited_cells=[
+                    CellCitation(
+                        table_id="ledger",
+                        row=2,
+                        column="ExpenditureAmount",
+                        value=1100,
+                    ),
+                    CellCitation(
+                        table_id="ledger",
+                        row=14,
+                        column="ExpenditureAmount",
+                        value=1510.61,
+                    ),
+                ],
+            ),
+            "final_answer": FinalAnswer(
+                answer="The expenditure amount increased by 410.61 yuan.",
+                confidence=0.95,
+            ),
+            "tool_observations": [
+                ToolObservation(
+                    tool_name="run_calculation",
+                    success=True,
+                    message="difference(ExpenditureAmount) = 410.61",
+                    data={
+                        "operation": "difference",
+                        "rows_used": 2,
+                        "result_rows": [
+                            {"Date": "2022/1/1", "ExpenditureAmount": 1100},
+                            {"Date": "2023/1/1", "ExpenditureAmount": 1510.61},
+                        ],
                     },
                 )
             ],
