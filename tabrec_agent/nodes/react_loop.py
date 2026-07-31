@@ -21,6 +21,7 @@ from tabrec_agent.schemas import (
     ComputeResult,
     ExplorationRequest,
     ExplorationReport,
+    ExplorerAction,
     QuerySpec,
     ReActAction,
     RetrievalDisambiguation,
@@ -32,6 +33,15 @@ from tabrec_agent.nodes.resolve_retrieval_ambiguity import (
     AGENT_CONTINUE,
     build_table_selection_candidates,
 )
+
+
+INLINE_EXPLORER_TOOLS = {
+    "inspect_region",
+    "profile_grid",
+    "search_cells",
+    "render_region",
+    "visual_inspect",
+}
 
 
 def plan_react_action(state: AgentState) -> dict:
@@ -78,7 +88,11 @@ def plan_react_action(state: AgentState) -> dict:
     source_action = _model_source_action(state, spec)
     review = state.get("artifact_review")
     explorer_was_used = _explorer_was_used(state)
-    if source_action is not None:
+    if _exploration_report_needs_application(state):
+        report = state["exploration_report"]
+        action = _action_from_exploration_report(state, spec, report)
+        updates.update(_mark_exploration_report_applied(state, report))
+    elif source_action is not None:
         action = source_action
     elif (
         state.get("repair_feedback")
@@ -90,8 +104,11 @@ def plan_react_action(state: AgentState) -> dict:
             rationale=state["repair_feedback"],
         )
     elif explorer_was_used and (
-        spec.confidence
-        < (config.exploration_confidence_threshold if config else 0.6)
+        (
+            state.get("exploration_report") is not None
+            and spec.confidence
+            < (config.exploration_confidence_threshold if config else 0.6)
+        )
         or _failed_execution_after_explorer(state)
     ):
         report = state.get("exploration_report")
@@ -115,7 +132,7 @@ def plan_react_action(state: AgentState) -> dict:
     elif _needs_exploration(decision_state, spec):
         if config and config.enable_spreadsheet_explorer:
             action, exploration_error, explorer_updates = (
-                _run_spreadsheet_explorer_action(decision_state, spec)
+                _plan_inline_explorer_action(decision_state, spec)
             )
             updates.update(explorer_updates)
         else:
@@ -137,6 +154,8 @@ def plan_react_action(state: AgentState) -> dict:
 
 def execute_react_action(state: AgentState) -> dict:
     action = state["pending_action"]
+    if action.tool_name in INLINE_EXPLORER_TOOLS:
+        return _execute_inline_explorer_action(state, action)
     if action.tool_name == "inspect_table":
         return _inspect_table(state, action)
     if action.tool_name == "search_cells":
@@ -383,7 +402,7 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
 
 def _explorer_was_used(state: AgentState) -> bool:
     return any(
-        item.tool_name == "spreadsheet_explorer"
+        item.tool_name in {*INLINE_EXPLORER_TOOLS, "spreadsheet_explorer"}
         for item in state.get("tool_observations", [])
     )
 
@@ -394,7 +413,8 @@ def _failed_execution_after_explorer(state: AgentState) -> bool:
         (
             index
             for index in range(len(observations) - 1, -1, -1)
-            if observations[index].tool_name == "spreadsheet_explorer"
+            if observations[index].tool_name
+            in {*INLINE_EXPLORER_TOOLS, "spreadsheet_explorer"}
         ),
         None,
     )
@@ -413,71 +433,159 @@ def _failed_execution_after_explorer(state: AgentState) -> bool:
     )
 
 
-def _run_spreadsheet_explorer_action(
+def _plan_inline_explorer_action(
     state: AgentState,
     spec: QuerySpec,
 ) -> tuple[ReActAction, str | None, dict[str, Any]]:
-    from tabrec_agent.exploration import run_spreadsheet_explorer
+    from tabrec_agent.exploration.graph import (
+        decide_explorer_action,
+        prepare_explorer,
+    )
 
+    request = _exploration_request(state, spec)
+    explorer_state = _inline_explorer_state(state, request)
+    explorer_state.update(prepare_explorer(explorer_state))
+    try:
+        decision = decide_explorer_action(explorer_state)
+    except Exception as error:  # noqa: BLE001
+        return _fallback_exploration_action(state, spec), str(error), {}
+
+    errors = decision.get("errors", [])
+    updates: dict[str, Any] = {}
+    report = decision.get("report")
+    if report is not None:
+        updates["exploration_report"] = report
+        updates.update(_mark_exploration_report_applied(state, report))
+        action = _action_from_exploration_report(state, spec, report)
+    else:
+        explorer_action = decision["pending_action"]
+        action = ReActAction(
+            tool_name=explorer_action.tool_name,
+            rationale=explorer_action.rationale,
+            args=explorer_action.args,
+        )
+        updates["route_history"] = [
+            *state.get("route_history", []),
+            f"explorer_skill:{explorer_action.tool_name}",
+        ]
+    return action, errors[-1] if errors else None, updates
+
+
+def _execute_inline_explorer_action(
+    state: AgentState,
+    action: ReActAction,
+) -> dict[str, Any]:
+    from tabrec_agent.exploration.graph import (
+        execute_explorer_action,
+        prepare_explorer,
+    )
+
+    spec = state.get("query_spec")
+    request = _exploration_request(state, spec)
+    explorer_state = _inline_explorer_state(state, request)
+    explorer_state.update(prepare_explorer(explorer_state))
+    explorer_state["pending_action"] = ExplorerAction(
+        tool_name=action.tool_name,
+        rationale=action.rationale,
+        args=action.args,
+    )
+    result = execute_explorer_action(explorer_state)
+    observations = result.get("observations", explorer_state["observations"])
+    observation = observations[-1]
+    main_observation = ToolObservation(
+        tool_name=observation.tool_name,
+        success=observation.success,
+        message=observation.message,
+        data={**observation.data, "explorer_skill": True},
+    )
+    updates: dict[str, Any] = {
+        **_append_observation(state, main_observation),
+        "explorer_observations": observations,
+    }
+    if result.get("report") is not None:
+        updates["exploration_report"] = result["report"]
+    return updates
+
+
+def _exploration_request(
+    state: AgentState,
+    spec: QuerySpec | None,
+) -> ExplorationRequest:
     parser_issues = []
     for index, table in enumerate(state.get("retrieved_tables", [])):
         parser_issues.extend(
             f"table[{index}]:{issue}"
             for issue in table.metadata.get("parser_issues", [])
         )
-    request = ExplorationRequest(
+    return ExplorationRequest(
         user_query=state["input"].contextual_query(),
         candidate_tables=state.get("retrieved_tables", []),
         current_query_spec=spec,
         parser_issues=parser_issues,
-        validation_issues=spec.validation_issues,
+        validation_issues=spec.validation_issues if spec else [],
         previous_observations=state.get("tool_observations", []),
         repair_feedback=state.get("repair_feedback", ""),
     )
-    try:
-        report, explorer_observations, explorer_errors = run_spreadsheet_explorer(
-            request,
-            state["config"],
-        )
-    except Exception as error:  # noqa: BLE001
-        return _fallback_exploration_action(state, spec), str(error), {}
 
-    main_observation = ToolObservation(
-        tool_name="spreadsheet_explorer",
+
+def _inline_explorer_state(
+    state: AgentState,
+    request: ExplorationRequest,
+) -> dict[str, Any]:
+    observations = state.get("explorer_observations", [])
+    return {
+        "request": request,
+        "config": state["config"],
+        "step": len(observations),
+        "render_count": sum(
+            item.tool_name == "render_region" and item.success
+            for item in observations
+        ),
+        "observations": observations,
+        "errors": [],
+    }
+
+
+def _exploration_report_needs_application(state: AgentState) -> bool:
+    if state.get("exploration_report") is None:
+        return False
+    observations = state.get("tool_observations", [])
+    latest_explorer = max(
+        (
+            index
+            for index, item in enumerate(observations)
+            if item.tool_name in INLINE_EXPLORER_TOOLS
+        ),
+        default=-1,
+    )
+    latest_applied = max(
+        (
+            index
+            for index, item in enumerate(observations)
+            if item.tool_name == "exploration_report_applied"
+        ),
+        default=-1,
+    )
+    return latest_explorer > latest_applied
+
+
+def _mark_exploration_report_applied(
+    state: AgentState,
+    report: ExplorationReport,
+) -> dict[str, Any]:
+    marker = ToolObservation(
+        tool_name="exploration_report_applied",
         success=report.status == "resolved",
         message=report.reason,
-        data={
-            "report": report.model_dump(),
-            "subagent_observations": [
-                item.model_dump() for item in explorer_observations
-            ],
-        },
+        data={"report": report.model_dump(), "explorer_skill": True},
     )
-    updates: dict[str, Any] = {
-        "exploration_report": report,
-        "explorer_observations": explorer_observations,
-        "tool_observations": [
-            *state.get("tool_observations", []),
-            main_observation,
-        ],
+    return {
+        "tool_observations": [*state.get("tool_observations", []), marker],
         "route_history": [
             *state.get("route_history", []),
-            f"spreadsheet_explorer:{report.recommended_action}",
+            f"explorer_skill_report:{report.recommended_action}",
         ],
     }
-    if explorer_errors:
-        updates["errors"] = [
-            *state.get("errors", []),
-            *[
-                AgentError(
-                    node="spreadsheet_explorer",
-                    message=message,
-                    detail={"fallback": report.recommended_action},
-                )
-                for message in explorer_errors
-            ],
-        ]
-    return _action_from_exploration_report(state, spec, report), None, updates
 
 
 def _action_from_exploration_report(

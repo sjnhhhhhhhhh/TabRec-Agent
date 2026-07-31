@@ -1,5 +1,28 @@
 # Spreadsheet Explorer Subagent
 
+> `feature/main-agent-explorer-skill` 起，默认主流程不再同步调用完整
+> Explorer Subgraph。本文后半部分保留旧图说明，便于复现实验基线。
+
+## 当前接入方式：主 Agent 按需加载 Skill
+
+Explorer 的领域提示词和底层工具继续保留，但它们现在属于主 ReAct
+循环的一部分：
+
+1. Planner 先基于完整列名和紧凑上下文生成 `QuerySpec`。
+2. 计划置信度不足、表头解析异常、执行失败或输出复核要求探索时，主
+   Agent 加载 `spreadsheet_explorer.md`。
+3. 主 Agent 每轮只选择一个探索工具：`inspect_region`、
+   `profile_grid`、`search_cells`、`render_region` 或
+   `visual_inspect`。
+4. 工具的原始观察直接追加到主 `AgentState.tool_observations`，同时保留
+   类型化的 `explorer_observations`；不再先压缩成 Subagent 摘要。
+5. 证据足够后生成 `ExplorationReport`，主 Agent 据此保持计划、重规划
+   或向用户澄清，再继续同一个 ReAct 循环。
+
+这样保留了 Skill 的专业探索顺序和工具约束，也让 Planner、Pandas
+沙箱、输出复核器都能看到同一份坐标证据。旧的
+`run_spreadsheet_explorer()` 仍作为独立基线入口保留，不再由默认主图调用。
+
 当前主 Agent 保留确定性执行主路径，只在计划或表格结构存在不确定性时调用 Spreadsheet Explorer Subagent。
 
 ## 触发条件

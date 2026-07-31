@@ -330,6 +330,10 @@ class ReActAction(BaseModel):
     tool_name: Literal[
         "inspect_table",
         "search_cells",
+        "inspect_region",
+        "profile_grid",
+        "render_region",
+        "visual_inspect",
         "replan",
         "execute_table_plan",
         "run_calculation",

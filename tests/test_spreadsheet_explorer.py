@@ -5,7 +5,7 @@ from openpyxl import Workbook
 from tabrec_agent.exploration import run_spreadsheet_explorer
 from tabrec_agent.exploration.skill import load_spreadsheet_explorer_skill
 from tabrec_agent.exploration.tools import inspect_region, profile_grid, render_region
-from tabrec_agent.nodes.react_loop import plan_react_action
+from tabrec_agent.nodes.react_loop import execute_react_action, plan_react_action
 from tabrec_agent.schemas import (
     ExplorationRequest,
     InputPayload,
@@ -253,7 +253,7 @@ def test_parser_issue_returns_replan_when_visual_model_is_unavailable(tmp_path):
     assert errors == []
 
 
-def test_main_react_node_invokes_explorer_and_uses_its_report(tmp_path):
+def test_main_react_node_runs_explorer_as_inline_react_tools(tmp_path):
     _, table = _workbook(tmp_path)
     spec = _request(table).current_query_spec.model_copy(update={"confidence": 0.4})
     state = {
@@ -272,12 +272,57 @@ def test_main_react_node_invokes_explorer_and_uses_its_report(tmp_path):
         "react_step": 1,
     }
 
-    updates = plan_react_action(state)
+    planned = plan_react_action(state)
 
-    assert updates["pending_action"].tool_name == "replan"
-    assert updates["exploration_report"].recommended_action == "replan"
-    assert updates["tool_observations"][-1].tool_name == "spreadsheet_explorer"
-    assert "spreadsheet_explorer:replan" in updates["route_history"]
+    assert planned["pending_action"].tool_name == "inspect_region"
+    assert "exploration_report" not in planned
+
+    executed = execute_react_action({**state, **planned})
+    next_state = {
+        **state,
+        **planned,
+        **executed,
+        "react_step": 2,
+    }
+    replanned = plan_react_action(next_state)
+
+    assert replanned["pending_action"].tool_name == "replan"
+    assert replanned["exploration_report"].recommended_action == "replan"
+    assert executed["tool_observations"][-1].tool_name == "inspect_region"
+    assert "explorer_skill_report:replan" in replanned["route_history"]
+
+
+def test_inline_explorer_keeps_raw_observation_in_main_agent_state(tmp_path):
+    _, table = _workbook(tmp_path)
+    spec = _request(table).current_query_spec.model_copy(update={"confidence": 0.4})
+    state = {
+        "input": InputPayload(user_query="x年级x班1的班主任是谁"),
+        "config": MainAgentConfig(
+            planner_provider="rule",
+            enable_visual_exploration=False,
+        ),
+        "retrieved_tables": [table],
+        "query_spec": spec,
+        "task_route": TaskRoute(operation="lookup"),
+        "tool_observations": [],
+        "explorer_observations": [],
+        "route_history": [],
+        "errors": [],
+        "react_step": 1,
+    }
+
+    planned = plan_react_action(state)
+    executed = execute_react_action({**state, **planned})
+
+    observation = executed["tool_observations"][-1]
+    assert observation.tool_name == "inspect_region"
+    assert observation.data["source"] == "workbook"
+    assert observation.data["axis_snapshot"]
+    assert observation.data["explorer_skill"] is True
+    assert not any(
+        item.tool_name == "spreadsheet_explorer"
+        for item in executed["tool_observations"]
+    )
 
 
 def test_visual_uncertainty_forces_inspect_render_visual_sequence(
