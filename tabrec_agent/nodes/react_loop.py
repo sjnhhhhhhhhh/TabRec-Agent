@@ -86,6 +86,7 @@ def plan_react_action(state: AgentState) -> dict:
             ]
 
     source_action = _model_source_action(state, spec)
+    use_main_controller = _should_use_main_agent_controller(decision_state, spec)
     review = state.get("artifact_review")
     explorer_was_used = _explorer_was_used(state)
     if _exploration_report_needs_application(state):
@@ -94,6 +95,17 @@ def plan_react_action(state: AgentState) -> dict:
         updates.update(_mark_exploration_report_applied(state, report))
     elif source_action is not None:
         action = source_action
+    elif use_main_controller:
+        action, controller_error = _choose_main_agent_action(decision_state, spec)
+        if controller_error:
+            updates["errors"] = [
+                *updates.get("errors", state.get("errors", [])),
+                AgentError(
+                    node="main_react_controller",
+                    message=controller_error,
+                    detail={"fallback": action.tool_name},
+                ),
+            ]
     elif (
         state.get("repair_feedback")
         and review is not None
@@ -158,6 +170,85 @@ def plan_react_action(state: AgentState) -> dict:
     else:
         action = _default_action_for_spec(state, spec)
     return _planned_action(state, action, updates)
+
+
+def _should_use_main_agent_controller(
+    state: AgentState,
+    spec: QuerySpec,
+) -> bool:
+    config = state.get("config")
+    if (
+        state["input"].index_name.startswith("mock")
+        or not config
+        or config.planner_provider == "rule"
+    ):
+        return False
+    try:
+        from tabrec_agent.integrations.qwen_planner import planner_available
+
+        if not planner_available(config):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+
+    observations = state.get("tool_observations", [])
+    execution_failed = any(
+        item.tool_name
+        in {
+            "execute_table_plan",
+            "run_calculation",
+            "run_pandas_sandbox",
+            "generate_chart",
+        }
+        and not item.success
+        for item in observations[-4:]
+    )
+    raw_observation_exists = any(
+        item.tool_name in INLINE_EXPLORER_TOOLS for item in observations
+    )
+    parser_is_uncertain = any(
+        table.metadata.get("parser_issues")
+        or any(
+            re.fullmatch(r"(?:column|unnamed)_?\d+", str(column), re.IGNORECASE)
+            for column in table.columns
+        )
+        for table in state.get("retrieved_tables", [])
+    )
+    return bool(
+        state.get("repair_feedback")
+        or execution_failed
+        or raw_observation_exists
+        or parser_is_uncertain
+        or spec.operation == "compare"
+        or spec.operation == "clarify"
+        or spec.confidence
+        < config.exploration_confidence_threshold
+    )
+
+
+def _choose_main_agent_action(
+    state: AgentState,
+    spec: QuerySpec,
+) -> tuple[ReActAction, str | None]:
+    config = state["config"]
+    try:
+        from tabrec_agent.integrations.qwen_planner import choose_main_agent_action
+
+        return (
+            choose_main_agent_action(
+                state["input"].contextual_query(),
+                spec,
+                state["retrieved_tables"],
+                state.get("tool_observations", []),
+                config,
+                repair_feedback=state.get("repair_feedback", ""),
+            ),
+            None,
+        )
+    except Exception as error:  # noqa: BLE001
+        if _needs_exploration(state, spec):
+            return _fallback_exploration_action(state, spec), str(error)
+        return _default_action_for_spec(state, spec), str(error)
 
 
 def execute_react_action(state: AgentState) -> dict:
@@ -526,11 +617,27 @@ def _execute_inline_explorer_action(
     result = execute_explorer_action(explorer_state)
     observations = result.get("observations", explorer_state["observations"])
     observation = observations[-1]
+    observation_data = {**observation.data, "explorer_skill": True}
+    if (
+        observation.tool_name == "inspect_region"
+        and observation.success
+        and observation.data.get("rows")
+    ):
+        raw_index = sum(
+            item.tool_name == "inspect_region"
+            and item.success
+            and bool(item.data.get("rows"))
+            for item in state.get("tool_observations", [])
+        )
+        observation_data["sandbox_views"] = {
+            "wide": f"raw_region_{raw_index}",
+            "long": f"raw_cells_{raw_index}",
+        }
     main_observation = ToolObservation(
         tool_name=observation.tool_name,
         success=observation.success,
         message=observation.message,
-        data={**observation.data, "explorer_skill": True},
+        data=observation_data,
     )
     updates: dict[str, Any] = {
         **_append_observation(state, main_observation),
@@ -1738,7 +1845,22 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
             {},
         )
 
-    table_indices = spec.target_table_indices or [
+    action_code = _clean_action_code(action.args.get("code"))
+    code = action_code or spec.pandas_code
+    if not code:
+        return _failed_tool(
+            state,
+            "run_pandas_sandbox",
+            "Pandas sandbox code is empty.",
+            {"operation": "pandas_sandbox"},
+        )
+
+    requested_indices = action.args.get("table_indices")
+    table_indices = (
+        requested_indices
+        if isinstance(requested_indices, list) and requested_indices
+        else spec.target_table_indices
+    ) or [
         _safe_table_index(action.args.get("table_index", spec.target_table_index), state)
     ]
     table_indices = list(
@@ -1749,7 +1871,11 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
     sandbox_aliases: dict[str, str] = {}
     for position, table_index in enumerate(table_indices):
         table = state["retrieved_tables"][table_index]
-        frame = _prepared_frame(table, spec)
+        frame = _prepared_frame(
+            table,
+            spec,
+            apply_plan_filters=not bool(action_code),
+        )
         frame["_source_table_id"] = table.table_id
         frame["来源工作簿"] = _workbook_name(table.workbook_id)
         frame["来源工作表"] = table.sheet_name
@@ -1759,18 +1885,27 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         sandbox_tables[canonical_name] = frame.to_dict(orient="records")
         sandbox_aliases[table.table_id] = canonical_name
 
-    combined = pd.concat(frames, ignore_index=True, sort=False)
-    if combined.empty:
+    raw_catalog = _materialize_raw_region_tables(
+        state,
+        sandbox_tables,
+        sandbox_aliases,
+    )
+    combined = (
+        pd.concat(frames, ignore_index=True, sort=False)
+        if frames
+        else pd.DataFrame()
+    )
+    if combined.empty and not raw_catalog:
         return _failed_tool(
             state,
             "run_pandas_sandbox",
-            "No rows remain after applying the planned filters.",
+            "No parsed rows or inspected workbook regions are available.",
             {"filters": spec.filter_conditions, "table_indices": table_indices},
         )
 
     try:
         sandbox_result = run_pandas_code(
-            spec.pandas_code,
+            code,
             sandbox_tables,
             aliases=sandbox_aliases,
             timeout_seconds=config.pandas_sandbox_timeout_seconds,
@@ -1780,7 +1915,14 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
             state,
             "run_pandas_sandbox",
             str(error),
-            {"operation": "pandas_sandbox", "table_indices": table_indices},
+            {
+                "operation": "pandas_sandbox",
+                "table_indices": table_indices,
+                "available_tables": list(sandbox_tables),
+                "available_columns": list(combined.columns),
+                "code_preview": code[:4000],
+                "error_type": "validation",
+            },
         )
     if not sandbox_result.success:
         return _failed_tool(
@@ -1791,6 +1933,9 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
                 "operation": "pandas_sandbox",
                 "table_indices": table_indices,
                 "available_columns": list(combined.columns),
+                "available_tables": list(sandbox_tables),
+                "code_preview": code[:4000],
+                "error_type": "execution",
             },
         )
 
@@ -1801,7 +1946,11 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         and {"_source_table_id", "_source_row"}.issubset(evidence_frame.columns)
     )
     if not has_lineage:
-        evidence_frame = combined.head(min(spec.limit, 20)).copy()
+        evidence_frame = (
+            combined.head(min(spec.limit, 20)).copy()
+            if not combined.empty
+            else pd.DataFrame.from_records(sandbox_result.result_rows)
+        )
     evidence_rows = _records(evidence_frame)
     citations = _citations_from_union_frame(evidence_frame)
     message = _sandbox_result_message(result_rows)
@@ -1814,12 +1963,15 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
             "table_indices": table_indices,
             "tables_used": len(table_indices),
             "rows_used": len(combined),
+            "available_tables": list(sandbox_tables),
+            "raw_regions_used": raw_catalog,
             "result_type": sandbox_result.result_type,
             "result_rows": result_rows,
             "evidence_rows": evidence_rows,
             "evidence_fallback": not has_lineage,
             "truncated": sandbox_result.truncated,
-            "code_preview": spec.pandas_code[:1200],
+            "code_preview": code[:1200],
+            "code_source": "action" if action_code else "query_spec",
         },
     )
     trace = [
@@ -1910,6 +2062,97 @@ def _sandbox_result_message(result_rows: list[dict[str, Any]]) -> str:
         ensure_ascii=False,
         default=str,
     )
+
+
+def _clean_action_code(value: Any) -> str:
+    code = str(value or "").strip()
+    if code.startswith("```"):
+        code = re.sub(r"^```(?:python)?\s*", "", code, flags=re.IGNORECASE)
+        code = re.sub(r"\s*```$", "", code)
+    return code.strip()
+
+
+def _materialize_raw_region_tables(
+    state: AgentState,
+    sandbox_tables: dict[str, list[dict[str, Any]]],
+    aliases: dict[str, str],
+) -> list[dict[str, Any]]:
+    catalog: list[dict[str, Any]] = []
+    raw_index = 0
+    for observation in state.get("tool_observations", []):
+        if (
+            observation.tool_name != "inspect_region"
+            or not observation.success
+            or not observation.data.get("rows")
+        ):
+            continue
+        data = observation.data
+        table_index = _safe_table_index(data.get("table_index", 0), state)
+        table = state["retrieved_tables"][table_index]
+        wide_rows: list[dict[str, Any]] = []
+        cell_rows: list[dict[str, Any]] = []
+        for row_payload in data.get("rows", []):
+            if not isinstance(row_payload, dict):
+                continue
+            excel_row = row_payload.get("row")
+            wide_row: dict[str, Any] = {
+                "_excel_row": excel_row,
+                "_source_row": excel_row,
+                "_source_table_id": table.table_id,
+                "_source_sheet": data.get("sheet") or table.sheet_name,
+            }
+            cells = row_payload.get("cells", [])
+            if not isinstance(cells, list):
+                continue
+            for cell in cells:
+                if not isinstance(cell, dict):
+                    continue
+                coordinate = str(cell.get("coordinate") or "")
+                match = re.fullmatch(r"([A-Z]+)(\d+)", coordinate.upper())
+                if not match:
+                    continue
+                column = match.group(1)
+                value = cell.get("value")
+                formula = cell.get("formula")
+                wide_row[column] = value
+                if formula not in (None, ""):
+                    wide_row[f"{column}_formula"] = formula
+                cell_rows.append(
+                    {
+                        "_coordinate": coordinate,
+                        "_excel_row": excel_row,
+                        "_excel_column": column,
+                        "value": value,
+                        "formula": formula,
+                        "_source_row": excel_row,
+                        "_source_table_id": table.table_id,
+                        "_source_sheet": data.get("sheet") or table.sheet_name,
+                    }
+                )
+            if len(wide_row) > 4:
+                wide_rows.append(wide_row)
+        if not wide_rows and not cell_rows:
+            continue
+
+        views = data.get("sandbox_views") or {}
+        wide_name = str(views.get("wide") or f"raw_region_{raw_index}")
+        long_name = str(views.get("long") or f"raw_cells_{raw_index}")
+        sandbox_tables[wide_name] = wide_rows
+        sandbox_tables[long_name] = cell_rows
+        aliases[f"{table.table_id}:raw:{raw_index}"] = wide_name
+        catalog.append(
+            {
+                "wide": wide_name,
+                "long": long_name,
+                "table_index": table_index,
+                "sheet": data.get("sheet") or table.sheet_name,
+                "range": data.get("range"),
+                "rows": len(wide_rows),
+                "cells": len(cell_rows),
+            }
+        )
+        raw_index += 1
+    return catalog
 
 
 def _execute_dataframe_calculation(
@@ -2762,7 +3005,12 @@ def _execute_compare(state: AgentState, spec: QuerySpec) -> dict:
     }
 
 
-def _prepared_frame(table: Any, spec: QuerySpec) -> pd.DataFrame:
+def _prepared_frame(
+    table: Any,
+    spec: QuerySpec,
+    *,
+    apply_plan_filters: bool = True,
+) -> pd.DataFrame:
     frame = pd.DataFrame(table.rows)
     if frame.empty:
         return frame
@@ -2770,7 +3018,11 @@ def _prepared_frame(table: Any, spec: QuerySpec) -> pd.DataFrame:
     data_start = int(table.metadata.get("data_start_row") or 1)
     frame["_source_row"] = [data_start + index for index in range(len(frame))]
     frame = frame[~frame.apply(_is_summary_row, axis=1)]
-    return _apply_filters(frame, spec.filter_conditions)
+    return (
+        _apply_filters(frame, spec.filter_conditions)
+        if apply_plan_filters
+        else frame
+    )
 
 
 def _enrich_lookup_spec(

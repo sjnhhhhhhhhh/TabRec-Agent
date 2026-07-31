@@ -239,7 +239,9 @@ def test_model_source_exploration_is_bounded_and_forces_replanning() -> None:
     assert next_plan["pending_action"].tool_name == "ask_clarification"
 
 
-def test_failed_execution_after_explorer_clarifies_instead_of_retrying() -> None:
+def test_failed_execution_returns_control_to_main_agent(monkeypatch) -> None:
+    import tabrec_agent.integrations.qwen_planner as qwen_planner
+
     state = _state()
     state["query_spec"] = QuerySpec(
         operation="lookup",
@@ -260,8 +262,17 @@ def test_failed_execution_after_explorer_clarifies_instead_of_retrying() -> None
             message="No rows matched.",
         ),
     ]
+    monkeypatch.setattr(qwen_planner, "planner_available", lambda _config: True)
+    monkeypatch.setattr(
+        qwen_planner,
+        "choose_main_agent_action",
+        lambda *_args, **_kwargs: ReActAction(
+            tool_name="inspect_region",
+            rationale="The failed filter is not enough reason to ask the user.",
+            args={"table_index": 0},
+        ),
+    )
 
     update = plan_react_action(state)
 
-    assert update["pending_action"].tool_name == "ask_clarification"
-    assert update["pending_action"].args["question"] == "请补充具体型号。"
+    assert update["pending_action"].tool_name == "inspect_region"

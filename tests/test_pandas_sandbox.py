@@ -16,6 +16,7 @@ from tabrec_agent.schemas import (
     ReActAction,
     TableIR,
     TaskRoute,
+    ToolObservation,
 )
 
 
@@ -69,6 +70,25 @@ def test_pandas_sandbox_exposes_read_only_table_id_alias():
 
     assert output.success is True
     assert output.result_rows == [{"姓名": "稻壳1", "收入": 500}]
+
+
+def test_pandas_sandbox_exposes_spreadsheet_number_coercion_helpers():
+    output = run_pandas_code(
+        """
+values = to_numeric_series(df["金额"])
+result = {"最大金额": values.max()}
+""",
+        {
+            "table_0": [
+                {"金额": "¥28,968.00"},
+                {"金额": "¥51.198.00"},
+                {"金额": "¥507,400.00"},
+            ]
+        },
+    )
+
+    assert output.success is True
+    assert output.result_rows == [{"最大金额": 507400.0}]
 
 
 @pytest.mark.parametrize(
@@ -146,7 +166,9 @@ evidence = result
     assert executed["compute_result"].cited_cells[0].row == 3
 
 
-def test_invalid_sandbox_plan_replans_before_spreadsheet_exploration():
+def test_invalid_sandbox_plan_enters_main_agent_controller(monkeypatch):
+    import tabrec_agent.integrations.qwen_planner as qwen_planner
+
     table = TableIR(
         table_id="projects",
         workbook_id="projects.xlsx",
@@ -166,6 +188,16 @@ def test_invalid_sandbox_plan_replans_before_spreadsheet_exploration():
         ),
         [table],
     )
+    monkeypatch.setattr(qwen_planner, "planner_available", lambda _config: True)
+    monkeypatch.setattr(
+        qwen_planner,
+        "choose_main_agent_action",
+        lambda *_args, **_kwargs: ReActAction(
+            tool_name="inspect_region",
+            rationale="Inspect source cells before replacing the invalid code.",
+            args={"table_index": 0},
+        ),
+    )
     state = {
         "input": InputPayload(user_query="哪个项目的数量最多？"),
         "config": MainAgentConfig(planner_provider="auto"),
@@ -179,5 +211,91 @@ def test_invalid_sandbox_plan_replans_before_spreadsheet_exploration():
 
     planned = plan_react_action(state)
 
-    assert planned["pending_action"].tool_name == "replan"
-    assert "inspect_region" not in planned["route_history"]
+    assert planned["pending_action"].tool_name == "inspect_region"
+
+
+def test_action_code_can_query_an_inspected_raw_workbook_region():
+    table = TableIR(
+        table_id="income:Sheet1",
+        workbook_id="income.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A12:B14",
+        columns=["明细", "值"],
+        rows=[{"明细": "模板", "值": None}],
+        metadata={"data_start_row": 12},
+    )
+    spec = QuerySpec(
+        operation="compare",
+        target_table_index=0,
+        target_table_indices=[0],
+        filter_conditions=[
+            {"column": "明细", "operator": "==", "value": "不存在"}
+        ],
+        execution_strategy="pandas_sandbox",
+        pandas_code="result = df.head(0)",
+        confidence=0.2,
+    )
+    inspected = ToolObservation(
+        tool_name="inspect_region",
+        success=True,
+        message="Inspected E6:G7.",
+        data={
+            "table_index": 0,
+            "source": "workbook",
+            "sheet": "Sheet1",
+            "range": "E6:G7",
+            "sandbox_views": {
+                "wide": "raw_region_0",
+                "long": "raw_cells_0",
+            },
+            "rows": [
+                {
+                    "row": 6,
+                    "cells": [
+                        {"coordinate": "E6", "value": "测试总数"},
+                        {"coordinate": "F6", "value": "已登记"},
+                    ],
+                },
+                {
+                    "row": 7,
+                    "cells": [
+                        {"coordinate": "E7", "value": 55},
+                        {"coordinate": "F7", "value": 6},
+                    ],
+                },
+            ],
+        },
+    )
+    state = {
+        "input": InputPayload(user_query="未登记测试有多少？"),
+        "config": MainAgentConfig(planner_provider="rule"),
+        "retrieved_tables": [table],
+        "query_spec": spec,
+        "task_route": TaskRoute(operation="compare"),
+        "tool_observations": [inspected],
+        "route_history": [],
+        "react_step": 2,
+        "pending_action": ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Use the inspected KPI cells.",
+            args={
+                "table_indices": [0],
+                "code": """
+raw = tables["raw_region_0"]
+total = pd.to_numeric(raw.loc[raw["_excel_row"] == 7, "E"]).iloc[0]
+registered = pd.to_numeric(raw.loc[raw["_excel_row"] == 7, "F"]).iloc[0]
+result = {"未登记测试数": int(total - registered)}
+evidence = raw.loc[raw["_excel_row"] == 7]
+""",
+            },
+        ),
+    }
+
+    executed = execute_react_action(state)
+
+    observation = executed["tool_observations"][-1]
+    assert observation.success is True
+    assert observation.data["result_rows"] == [{"未登记测试数": 49}]
+    assert observation.data["code_source"] == "action"
+    assert observation.data["raw_regions_used"][0]["wide"] == "raw_region_0"

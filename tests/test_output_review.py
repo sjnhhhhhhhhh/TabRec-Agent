@@ -55,6 +55,36 @@ def test_output_repair_preserves_the_last_valid_plan():
     assert repaired["explorer_observations"] == []
 
 
+def test_output_repair_preserves_raw_workbook_observations():
+    raw = ToolObservation(
+        tool_name="inspect_region",
+        success=True,
+        message="Inspected A1:C4.",
+        data={"rows": [{"row": 1, "cells": []}]},
+    )
+    repaired = prepare_output_repair(
+        {
+            "artifact_review": ArtifactReview(
+                passed=False,
+                reason="答案需要重新计算",
+                issues=["答案需要重新计算"],
+                repair_target="explore",
+            ),
+            "tool_observations": [
+                raw,
+                ToolObservation(
+                    tool_name="run_pandas_sandbox",
+                    success=False,
+                    message="bad code",
+                ),
+            ],
+            "route_history": [],
+        }
+    )
+
+    assert repaired["tool_observations"] == [raw]
+
+
 def test_output_review_trusts_deterministic_total_without_llm_override(monkeypatch):
     monkeypatch.setattr(
         "tabrec_agent.nodes.output_review._llm_review",

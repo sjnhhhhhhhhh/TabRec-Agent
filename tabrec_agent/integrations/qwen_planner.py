@@ -737,6 +737,202 @@ Output-review feedback:
     )
 
 
+def choose_main_agent_action(
+    user_query: str,
+    spec: QuerySpec | None,
+    tables: list[TableIR],
+    observations: list[ToolObservation],
+    config: MainAgentConfig,
+    repair_feedback: str = "",
+) -> ReActAction:
+    """Let the main agent choose between the fast plan and raw workbook tools."""
+
+    table_summaries = [
+        {
+            "table_index": index,
+            "table_id": table.table_id,
+            "workbook": Path(table.workbook_id).name,
+            "sheet": table.sheet_name,
+            "range": table.cell_range,
+            "title": table.title,
+            "columns": table.columns,
+            "sample_rows": _safe_preview_rows(table.rows, 3),
+            "parser_issues": table.metadata.get("parser_issues", []),
+        }
+        for index, table in enumerate(tables[:8])
+    ]
+    observation_payload = [
+        _main_agent_observation_payload(item)
+        for item in observations[-6:]
+    ]
+    raw_views = [
+        {
+            "wide": item.data.get("sandbox_views", {}).get("wide"),
+            "long": item.data.get("sandbox_views", {}).get("long"),
+            "table_index": item.data.get("table_index"),
+            "sheet": item.data.get("sheet"),
+            "range": item.data.get("range"),
+        }
+        for item in observations
+        if item.tool_name == "inspect_region"
+        and item.success
+        and item.data.get("sandbox_views")
+    ]
+    prompt = f"""
+You are the main ReAct controller for a read-only Excel analysis agent.
+Choose exactly one next action. The current QuerySpec is only a suggested fast
+path, never a constraint. Trust tool observations and source workbook cells over
+the parsed plan.
+
+Allowed actions:
+- inspect_region: read real workbook cells, formulas, merged ranges and axes.
+  args={{"table_index":0,"range":"A1:M30"}}; omit range for the bounded used range.
+- search_cells: locate literal values. args={{"table_index":-1,"terms":["keyword"]}}
+- profile_grid: enumerate a rectangular numeric matrix after its axes are known.
+  args={{"table_index":0,"data_range":"B2:M16",
+         "row_label_columns":["A"],"column_header_rows":[1],"limit":10}}
+- render_region: render a difficult layout after structured inspection.
+- visual_inspect: inspect a previously rendered region only when layout semantics
+  remain ambiguous.
+- execute_table_plan, run_calculation, generate_chart: use the current QuerySpec
+  only when its columns, filters and operation are complete and supported.
+- run_pandas_sandbox: write a read-only Pandas program yourself.
+  args={{"table_indices":[0],"code":"..."}}
+- ask_clarification: only when source evidence remains genuinely ambiguous after
+  reasonable inspection.
+
+Pandas sandbox contract:
+- `pd`, `np`, `math`, `re`, `to_number`, `to_numeric_series`, `tables`, and
+  `df` are preloaded. Imports and file/network access are forbidden.
+- Parsed candidates selected by table_indices are `table_0`, `table_1`, ...
+  and `df` is the first parsed table.
+- Every successful inspect_region also exposes a wide coordinate table such as
+  `raw_region_0` and a long cell table such as `raw_cells_0`. Use
+  `tables["raw_region_0"]` or `tables["raw_cells_0"]`.
+- Wide raw tables contain `_excel_row`, Excel-letter columns such as `A`, `B`,
+  and source lineage. Long tables contain `_coordinate`, `_excel_column`,
+  `value`, and `formula`.
+- Code must assign the final answer to `result`; assign supporting source rows
+  to `evidence`. Preserve `_source_table_id` and `_source_row` where possible.
+- For currency, percentages, units and inconsistent thousands separators,
+  prefer `to_numeric_series(frame["column"])` or `to_number(value)` instead of
+  writing another ad-hoc parser.
+
+Decision policy:
+1. Use a valid simple QuerySpec as the fast path.
+2. If a filter returned zero rows, a numeric parser failed, columns are
+   placeholders, the workbook has multiple tables/regions, or review rejected
+   the answer, do not repeat the same failed action. Inspect real cells.
+3. After the layout is understood, prefer one explicit Pandas program over
+   repeatedly patching QuerySpec.
+4. Never invent a column, unit, row, or business meaning that is absent from the
+   source. Do not answer from sample rows yourself; use an execution tool.
+
+Return JSON only:
+{{"tool_name":"...", "rationale":"...", "args":{{...}}}}
+
+User question:
+{user_query}
+
+Suggested QuerySpec:
+{json.dumps(spec.model_dump() if spec else None, ensure_ascii=False, default=str, indent=2)}
+
+Candidate tables:
+{json.dumps(table_summaries, ensure_ascii=False, default=str, indent=2)}
+
+Available raw sandbox views:
+{json.dumps(raw_views, ensure_ascii=False, default=str, indent=2)}
+
+Recent observations:
+{json.dumps(observation_payload, ensure_ascii=False, default=str, indent=2)}
+
+Output-review feedback:
+{repair_feedback or "(none)"}
+""".strip()
+    content = chat_with_qwen(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Choose one safe spreadsheet action. Return strict JSON only. "
+                    "Do not calculate the answer in prose."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        config,
+        purpose="main_react_action",
+    )
+    raw = _extract_json(content)
+    allowed = {
+        "inspect_region",
+        "search_cells",
+        "profile_grid",
+        "render_region",
+        "visual_inspect",
+        "execute_table_plan",
+        "run_calculation",
+        "run_pandas_sandbox",
+        "generate_chart",
+        "ask_clarification",
+    }
+    tool_name = raw.get("tool_name")
+    if tool_name not in allowed:
+        raise ValueError(f"Unsupported main ReAct action: {tool_name}")
+    args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+    if tool_name == "run_pandas_sandbox":
+        args["code"] = _strip_preloaded_imports(
+            _strip_code_fences(str(args.get("code") or ""))
+        ).strip()
+        if not args["code"]:
+            raise ValueError("run_pandas_sandbox requires non-empty code")
+    return ReActAction(
+        tool_name=tool_name,
+        rationale=str(raw.get("rationale") or "Main-agent evidence-driven action."),
+        args=args,
+    )
+
+
+def _main_agent_observation_payload(
+    observation: ToolObservation,
+) -> dict[str, Any]:
+    data = observation.data
+    if observation.tool_name == "inspect_region":
+        selected = {
+            "table_index": data.get("table_index"),
+            "sheet": data.get("sheet"),
+            "range": data.get("range"),
+            "used_range": data.get("used_range"),
+            "sandbox_views": data.get("sandbox_views"),
+            "merged_ranges": data.get("merged_ranges"),
+            "parser_issues": data.get("parser_issues"),
+            "rows": data.get("rows"),
+        }
+        limit = 12_000
+    elif observation.tool_name == "run_pandas_sandbox":
+        selected = {
+            "operation": data.get("operation"),
+            "table_indices": data.get("table_indices"),
+            "available_tables": data.get("available_tables"),
+            "available_columns": data.get("available_columns"),
+            "raw_regions_used": data.get("raw_regions_used"),
+            "code_preview": data.get("code_preview"),
+            "result_rows": data.get("result_rows"),
+            "evidence_rows": data.get("evidence_rows"),
+            "error_type": data.get("error_type"),
+        }
+        limit = 6_000
+    else:
+        selected = data
+        limit = 2_000
+    return {
+        "tool": observation.tool_name,
+        "success": observation.success,
+        "message": observation.message[:1_200],
+        "data": _truncate_json_value(selected, limit),
+    }
+
+
 def _safe_preview_rows(
     rows: list[dict[str, Any]],
     limit: int,

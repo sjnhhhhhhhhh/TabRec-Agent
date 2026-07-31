@@ -87,7 +87,16 @@ def prepare_output_repair(state: AgentState) -> dict:
     preserved_observations = [
         item
         for item in state.get("tool_observations", [])
-        if item.tool_name in {"inspect_table", "search_cells", "profile_table"}
+        if item.tool_name
+        in {
+            "inspect_table",
+            "inspect_region",
+            "search_cells",
+            "profile_grid",
+            "render_region",
+            "visual_inspect",
+            "profile_table",
+        }
     ]
     return {
         "repair_feedback": review.reason,
@@ -130,12 +139,17 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         return [], "none"
 
     answer = final.answer.strip()
-    if spec and spec.operation == "lookup":
+    observation = _latest_execution_observation(state)
+    data = observation.data if observation else {}
+    sandbox_execution = bool(
+        observation
+        and observation.tool_name == "run_pandas_sandbox"
+        and observation.success
+    )
+    if spec and spec.operation == "lookup" and not sandbox_execution:
         if re.fullmatch(r"找到\s*\d+\s*条符合条件的记录。?", answer):
             return ["Lookup 只返回了记录数量，没有回答用户询问的字段。"], "plan"
 
-    observation = _latest_execution_observation(state)
-    data = observation.data if observation else {}
     if spec and spec.operation == "analyze":
         if observation is None or observation.tool_name not in {
             "analyze_relationship",
@@ -151,7 +165,7 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         or data.get("evidence_rows")
         or []
     )
-    if spec and spec.operation == "lookup":
+    if spec and spec.operation == "lookup" and not sandbox_execution:
         answer_columns = data.get("answer_columns") or spec.answer_columns
         legacy_answer_column = (
             data.get("value_column") or spec.value_column or spec.metric

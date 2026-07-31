@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import math
 import multiprocessing as mp
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -216,11 +217,14 @@ def _sandbox_worker(
             "enumerate": enumerate,
             "float": float,
             "int": int,
+            "isinstance": isinstance,
             "len": len,
             "list": list,
+            "map": map,
             "max": max,
             "min": min,
             "range": range,
+            "repr": repr,
             "round": round,
             "set": set,
             "sorted": sorted,
@@ -234,6 +238,9 @@ def _sandbox_worker(
             "pd": pd,
             "np": np,
             "math": math,
+            "re": re,
+            "to_number": _to_number,
+            "to_numeric_series": _to_numeric_series,
             "tables": tables,
             "df": first_frame,
         }
@@ -269,6 +276,42 @@ def _sandbox_worker(
         )
     finally:
         connection.close()
+
+
+def _to_number(value: Any) -> float:
+    """Coerce common spreadsheet currency, percent and thousands formats."""
+
+    if value is None or isinstance(value, bool):
+        return float("nan")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return float("nan")
+    negative = text.startswith("(") and text.endswith(")")
+    cleaned = re.sub(r"[^0-9,.\-]", "", text)
+    if not cleaned or cleaned in {"-", ".", ",", "-.", "-,"}:
+        return float("nan")
+    sign = -1.0 if negative or cleaned.startswith("-") else 1.0
+    cleaned = cleaned.lstrip("-")
+    separators = [index for index, char in enumerate(cleaned) if char in ".,"]
+    if separators:
+        last = separators[-1]
+        fractional_digits = len(cleaned) - last - 1
+        if fractional_digits in {1, 2}:
+            integer = re.sub(r"[.,]", "", cleaned[:last])
+            fraction = re.sub(r"[.,]", "", cleaned[last + 1 :])
+            cleaned = f"{integer}.{fraction}"
+        else:
+            cleaned = re.sub(r"[.,]", "", cleaned)
+    try:
+        return sign * float(cleaned)
+    except ValueError:
+        return float("nan")
+
+
+def _to_numeric_series(series: Any) -> Any:
+    return series.map(_to_number)
 
 
 def _apply_resource_limits() -> None:
