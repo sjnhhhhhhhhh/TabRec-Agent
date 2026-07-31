@@ -14,6 +14,7 @@ def prepare_run(state: AgentState) -> dict:
         "repair_feedback": state.get("repair_feedback", ""),
         "tool_observations": state.get("tool_observations", []),
         "explorer_observations": state.get("explorer_observations", []),
+        "user_intervention_count": state.get("user_intervention_count", 0),
     }
 
 

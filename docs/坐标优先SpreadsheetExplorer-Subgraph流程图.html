@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>坐标优先 Spreadsheet Explorer Subgraph</title>
+  <style>
+    :root {
+      --ink: #172033;
+      --muted: #64748b;
+      --line: #d9e2ef;
+      --surface: #ffffff;
+      --canvas: #f6f8fc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    main { width: min(1380px, calc(100% - 40px)); margin: 36px auto 60px; }
+    header { margin-bottom: 20px; }
+    h1 { margin: 0 0 8px; font-size: 32px; letter-spacing: 0; }
+    header p { margin: 0; color: var(--muted); line-height: 1.7; }
+    section {
+      margin-top: 18px;
+      padding: 22px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    h2 { margin: 0 0 6px; font-size: 20px; }
+    .subtitle { margin: 0 0 16px; color: var(--muted); }
+    .diagram { overflow: auto; min-height: 420px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; color: var(--muted); }
+    .legend span::before {
+      content: "";
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      margin-right: 6px;
+      border-radius: 2px;
+      background: var(--color);
+    }
+    .notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .note { padding: 14px; border-left: 3px solid #2563eb; background: #f8fafc; }
+    .note strong { display: block; margin-bottom: 5px; }
+    .note p { margin: 0; color: var(--muted); line-height: 1.6; }
+    @media (max-width: 820px) {
+      main { width: min(100% - 20px, 1380px); margin-top: 18px; }
+      h1 { font-size: 25px; }
+      section { padding: 14px; }
+      .notes { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>坐标优先 Spreadsheet Explorer Subgraph</h1>
+    <p>从源工作表的真实使用区域、首行、首列和单元格坐标恢复结构。模型判断结构，程序枚举数值，视觉负责兜底复核。</p>
+  </header>
+
+  <section>
+    <h2>主探索链路</h2>
+    <p class="subtitle">对应当前 Explorer 的 inspect_region、profile_grid、render_region 与 visual_inspect。</p>
+    <div class="diagram">
+      <pre class="mermaid">
+flowchart TD
+    A["MainAgent 提交 ExplorationRequest"] --> B["prepare：加载独立 Skill Prompt 与预算"]
+    B --> C["inspect_region：打开源 Workbook"]
+    C --> D["取得真实 Used Range、Sheet 列表、合并单元格与公式"]
+    D --> E["提取顶部行、左侧列和坐标化原始单元格"]
+    E --> F["附带现有 TableIR 投影，仅供对照"]
+    F --> G["模型提出结构假设"]
+    G --> G1["column_header_rows"]
+    G --> G2["row_label_columns"]
+    G --> G3["data_range"]
+    G1 --> H{"结构是否足以执行"}
+    G2 --> H
+    G3 --> H
+    H -->|"是，需要全表极值或比较"| I["profile_grid：按明确坐标枚举源单元格"]
+    I --> J["绑定 Coordinate、Row Label、Column Label 与 Value"]
+    J --> K["程序排序并返回 maximum、minimum、Top 与 Bottom"]
+    K --> L{"证据是否支持当前计划"}
+    L -->|"支持"| M["ExplorationReport：keep_plan"]
+    L -->|"计划字段或方向错误"| N["ExplorationReport：replan + suggested_header_plan"]
+    H -->|"否，布局或业务语义仍不确定"| O["render_region：渲染真实使用区域"]
+    P["连续两次 replan 无进展"] --> O
+    O --> Q["visual_inspect：多模态判断布局、实体与语义"]
+    Q --> R{"视觉结论"}
+    R -->|"结构可恢复，需要新计划"| N
+    R -->|"视觉支持当前计划"| M
+    R -->|"用户前提与表冲突"| S["ExplorationReport：clarify"]
+    R -->|"仍无法确定"| N
+
+    classDef main fill:#eaf2ff,stroke:#2563eb,stroke-width:2px,color:#172033;
+    classDef inspect fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#172033;
+    classDef execute fill:#eaf8f2,stroke:#07865f,stroke-width:2px,color:#172033;
+    classDef model fill:#f2edff,stroke:#7357c7,stroke-width:2px,color:#172033;
+    class A,B,M,N,S main;
+    class C,D,E,F,O,P inspect;
+    class I,J,K execute;
+    class G,G1,G2,G3,Q,R model;
+      </pre>
+    </div>
+    <div class="legend">
+      <span style="--color:#2563eb">主 Agent 与报告</span>
+      <span style="--color:#ea580c">源文件检查与视觉兜底</span>
+      <span style="--color:#07865f">确定性坐标枚举</span>
+      <span style="--color:#7357c7">模型结构判断</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>职责边界</h2>
+    <div class="notes">
+      <div class="note"><strong>模型做什么</strong><p>根据坐标快照提出表头行、行标签列和数据区域；判断是否存在语义冲突。模型不手抄整张表。</p></div>
+      <div class="note"><strong>程序做什么</strong><p>读取真实单元格，按模型给出的坐标范围枚举、排序和绑定标签，确保极值能回溯到 H3 这样的源坐标。</p></div>
+      <div class="note"><strong>视觉做什么</strong><p>只在合并表头、方向不明、业务语义不明或 replan 无进展时介入；视觉结论还要由源单元格验证。</p></div>
+    </div>
+  </section>
+</main>
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: true, securityLevel: "loose", theme: "base" });
+</script>
+</body>
+</html>

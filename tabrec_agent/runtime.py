@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
+
+from langgraph.checkpoint.memory import InMemorySaver
 
 from tabrec_agent.main_agent import MainAgent
 from tabrec_agent.metrics import collect_request_metrics
@@ -14,21 +17,57 @@ NodeCallback = Callable[
 ]
 
 
+GRAPH_CHECKPOINTER = InMemorySaver()
+PENDING_PERFORMANCE: dict[str, dict[str, Any]] = {}
+
+
 def execute_agent(
-    payload: InputPayload,
+    payload: InputPayload | None,
     on_node: NodeCallback | None = None,
     config: MainAgentConfig | None = None,
+    *,
+    thread_id: str | None = None,
+    resume_value: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute one graph run and collect node, phase and LLM metrics."""
 
+    if payload is None and resume_value is None:
+        raise ValueError("payload is required for a new agent run")
+
     started_at = time.monotonic()
     previous_node_at = started_at
-    agent = MainAgent(mode="react", config=config)
-    live_state = agent.initial_state(payload)
+    run_thread_id = thread_id or uuid.uuid4().hex
+    previous_performance = (
+        PENDING_PERFORMANCE.get(run_thread_id) if resume_value is not None else None
+    )
+    agent = MainAgent(
+        mode="react",
+        config=config,
+        checkpointer=GRAPH_CHECKPOINTER,
+    )
+    if resume_value is None:
+        assert payload is not None
+        live_state = agent.initial_state(payload)
+        stream = agent.stream(payload, thread_id=run_thread_id)
+    else:
+        if not thread_id:
+            raise ValueError("thread_id is required when resuming an agent run")
+        live_state = agent.saved_state(run_thread_id)
+        if not live_state:
+            raise ValueError("pending agent run not found or expired")
+        stream = agent.resume(run_thread_id, resume_value)
+
+    interrupted = False
 
     with collect_request_metrics() as metrics:
         try:
-            for chunk in agent.stream(payload):
+            for chunk in stream:
+                if "__interrupt__" in chunk:
+                    interrupts = chunk.get("__interrupt__") or ()
+                    pending = interrupts[0].value if interrupts else {}
+                    live_state["pending_disambiguation"] = pending
+                    interrupted = True
+                    continue
                 for node_name, raw_update in chunk.items():
                     update = raw_update if isinstance(raw_update, dict) else {}
                     if update:
@@ -56,7 +95,56 @@ def execute_agent(
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
         performance = metrics.snapshot(elapsed_ms)
 
+    if previous_performance:
+        performance = _merge_performance(previous_performance, performance)
+
+    performance["thread_id"] = run_thread_id
+    performance["status"] = "awaiting_selection" if interrupted else "complete"
+    if interrupted:
+        PENDING_PERFORMANCE[run_thread_id] = performance
+    else:
+        PENDING_PERFORMANCE.pop(run_thread_id, None)
+        GRAPH_CHECKPOINTER.delete_thread(run_thread_id)
+
     return live_state, performance
+
+
+def _merge_performance(
+    previous: dict[str, Any],
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    """Combine active compute time across an interrupt/resume boundary."""
+
+    previous_llm = previous.get("llm") or {}
+    current_llm = current.get("llm") or {}
+    phases = {
+        phase: int((previous.get("phase_elapsed_ms") or {}).get(phase, 0))
+        + int((current.get("phase_elapsed_ms") or {}).get(phase, 0))
+        for phase in ("retrieval", "planning", "execution", "synthesis")
+    }
+    return {
+        "total_elapsed_ms": int(previous.get("total_elapsed_ms", 0))
+        + int(current.get("total_elapsed_ms", 0)),
+        "phase_elapsed_ms": phases,
+        "nodes": [*(previous.get("nodes") or []), *(current.get("nodes") or [])],
+        "llm": {
+            "call_count": int(previous_llm.get("call_count", 0))
+            + int(current_llm.get("call_count", 0)),
+            "successful_calls": int(previous_llm.get("successful_calls", 0))
+            + int(current_llm.get("successful_calls", 0)),
+            "prompt_tokens": int(previous_llm.get("prompt_tokens", 0))
+            + int(current_llm.get("prompt_tokens", 0)),
+            "completion_tokens": int(previous_llm.get("completion_tokens", 0))
+            + int(current_llm.get("completion_tokens", 0)),
+            "total_tokens": int(previous_llm.get("total_tokens", 0))
+            + int(current_llm.get("total_tokens", 0)),
+            "calls": [
+                *(previous_llm.get("calls") or []),
+                *(current_llm.get("calls") or []),
+            ],
+        },
+        "token_scope": current.get("token_scope") or previous.get("token_scope"),
+    }
 
 
 def phase_for_node(node_name: str) -> str:
@@ -64,6 +152,7 @@ def phase_for_node(node_name: str) -> str:
         "prepare_run",
         "mark_retrieval_attempt",
         "retrieve_tables",
+        "resolve_retrieval_ambiguity",
     }:
         return "retrieval"
     if node_name in {

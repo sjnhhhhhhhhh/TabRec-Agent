@@ -74,6 +74,117 @@ def test_visual_plan_requires_axes_labels_and_numeric_values():
     assert "可视化纵轴没有可识别的数值数据。" in assessed.validation_issues
 
 
+def test_dataframe_calculation_plan_is_valid_without_legacy_aggregation():
+    table = _table().model_copy(
+        update={
+            "columns": ["任务类型", "预期结果", "实际结果"],
+            "rows": [
+                {"任务类型": "Lookup", "预期结果": "A", "实际结果": "A"},
+            ],
+        }
+    )
+    assessed = assess_query_spec(
+        "按任务类型统计正确率",
+        QuerySpec.model_validate(
+            {
+                "operation": "calculate",
+                "confidence": 0.95,
+                "dataframe_steps": [
+                    {
+                        "type": "derive",
+                        "output_column": "is_correct",
+                        "operator": "eq",
+                        "left_column": "预期结果",
+                        "right_column": "实际结果",
+                    },
+                    {
+                        "type": "aggregate",
+                        "group_by": ["任务类型"],
+                        "metrics": [
+                            {
+                                "name": "正确率",
+                                "operator": "mean",
+                                "column": "is_correct",
+                                "unit": "percent",
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        [table],
+    )
+
+    assert assessed.validation_checks["dataframe_steps_valid"] is True
+    assert assessed.confidence == 0.95
+
+
+def test_dataframe_calculation_plan_rejects_missing_source_column():
+    assessed = assess_query_spec(
+        "统计正确率",
+        QuerySpec.model_validate(
+            {
+                "operation": "calculate",
+                "confidence": 0.99,
+                "dataframe_steps": [
+                    {
+                        "type": "derive",
+                        "output_column": "is_correct",
+                        "operator": "eq",
+                        "left_column": "预期结果",
+                        "right_column": "不存在的实际结果",
+                    },
+                    {
+                        "type": "aggregate",
+                        "metrics": [
+                            {
+                                "name": "正确率",
+                                "operator": "mean",
+                                "column": "is_correct",
+                                "unit": "percent",
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        [_table()],
+    )
+
+    assert assessed.confidence < 0.6
+    assert "不存在的字段" in "".join(assessed.validation_issues)
+
+
+def test_compare_dataframe_plan_does_not_require_legacy_grouping_shape():
+    assessed = assess_query_spec(
+        "工程量最小的项目是什么？",
+        QuerySpec.model_validate(
+            {
+                "operation": "compare",
+                "confidence": 0.96,
+                "dataframe_steps": [
+                    {
+                        "type": "rank",
+                        "by": "销售额",
+                        "order": "asc",
+                        "limit": 1,
+                        "keep_ties": True,
+                        "normalize": "number",
+                    },
+                    {
+                        "type": "select",
+                        "columns": ["月份", "销售额"],
+                    },
+                ],
+            }
+        ),
+        [_table()],
+    )
+
+    assert assessed.validation_checks["comparison_dataframe_steps_valid"] is True
+    assert assessed.confidence == 0.96
+
+
 def test_explicit_top_k_and_year_boundary_must_be_preserved():
     table = _table().model_copy(
         update={

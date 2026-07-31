@@ -4,7 +4,7 @@ from openpyxl import Workbook
 
 from tabrec_agent.exploration import run_spreadsheet_explorer
 from tabrec_agent.exploration.skill import load_spreadsheet_explorer_skill
-from tabrec_agent.exploration.tools import inspect_region, render_region
+from tabrec_agent.exploration.tools import inspect_region, profile_grid, render_region
 from tabrec_agent.nodes.react_loop import plan_react_action
 from tabrec_agent.schemas import (
     ExplorationRequest,
@@ -93,6 +93,132 @@ def test_inspect_and_render_region_from_source_workbook(tmp_path):
     image_path = Path(rendered.data["image_path"])
     assert image_path.exists()
     assert image_path.stat().st_size > 0
+
+
+def test_coordinate_first_inspection_and_grid_profile_ignore_broken_table_ir():
+    workbook_path = (
+        Path(__file__).resolve().parents[1]
+        / "benchmark/data/chinese/spreadsheet/职场通用 (30).xlsx"
+    )
+    table = TableIR(
+        table_id="broken-horizontal-matrix",
+        workbook_id=str(workbook_path),
+        sheet_id="Sheet30",
+        sheet_name="Sheet30",
+        cell_range="A1:B13",
+        columns=["项目", "摘要"],
+        rows=[{"项目": "稻壳1", "摘要": "稻壳2"}],
+        metadata={
+            "resolved_path": str(workbook_path),
+            "parser": "horizontal_matrix_header_v1",
+            "parser_source": "rule_matrix",
+        },
+    )
+    request = ExplorationRequest(
+        user_query="哪个稻壳在哪个月的收入最高？",
+        candidate_tables=[table],
+        current_query_spec=QuerySpec(operation="compare", confidence=0.4),
+    )
+
+    inspected = inspect_region(request, {"table_index": 0})
+    profiled = profile_grid(
+        request,
+        {
+            "table_index": 0,
+            "data_range": "B2:M16",
+            "row_label_columns": ["A"],
+            "column_header_rows": [1],
+        },
+    )
+
+    assert inspected.data["used_range"] == "A1:M16"
+    assert inspected.data["range"] == "A1:M16"
+    assert inspected.data["table_ir_projection"]["range"] == "A1:B13"
+    assert inspected.data["axis_snapshot"]["top_rows"][0]["cells"][0] == {
+        "coordinate": "A1",
+        "value": "姓名/月份",
+    }
+    assert profiled.success is True
+    assert profiled.data["numeric_cell_count"] == 180
+    assert profiled.data["maximum"] == {
+        "coordinate": "H3",
+        "value": 1592,
+        "row_labels": {"A": "稻壳2"},
+        "column_labels": {"1": "7月"},
+    }
+    assert profiled.data["structure_plan"] == {
+        "sheet": "Sheet30",
+        "used_range": "A1:M16",
+        "data_range": "B2:M16",
+        "row_label_columns": ["A"],
+        "column_header_rows": [1],
+        "orientation": "records_by_rows_and_columns",
+    }
+
+
+def test_explorer_subgraph_enforces_inspect_then_profiles_model_coordinates(
+    tmp_path,
+    monkeypatch,
+):
+    import tabrec_agent.exploration.graph as explorer_graph
+
+    _, table = _workbook(tmp_path)
+    request = ExplorationRequest(
+        user_query="哪个班级总积分最高？",
+        candidate_tables=[table],
+        current_query_spec=QuerySpec(operation="compare", confidence=0.4),
+    )
+
+    def model_action(state):
+        tools = [item.tool_name for item in state.get("observations", [])]
+        if "profile_grid" not in tools:
+            return ExplorerAction(
+                tool_name="profile_grid",
+                rationale="The source axes identify rows as classes and C as total score.",
+                args={
+                    "table_index": 0,
+                    "data_range": "C3:C4",
+                    "row_label_columns": ["A"],
+                    "column_header_rows": [2],
+                },
+            )
+        return ExplorerAction(
+            tool_name="finish",
+            rationale="Coordinate-bound evidence supports the plan.",
+            args={
+                "status": "resolved",
+                "recommended_action": "keep_plan",
+                "target_table_indices": [0],
+                "confidence": 0.95,
+                "reason": "The maximum is bound to a source cell and both axes.",
+            },
+        )
+
+    monkeypatch.setattr(explorer_graph, "_EXPLORER_APP", None)
+    monkeypatch.setattr(explorer_graph, "_model_action", model_action)
+    report, observations, errors = explorer_graph.run_spreadsheet_explorer(
+        request,
+        MainAgentConfig(planner_provider="auto", explorer_max_steps=3),
+    )
+
+    assert [item.tool_name for item in observations] == [
+        "inspect_region",
+        "profile_grid",
+    ]
+    assert observations[-1].data["maximum"]["coordinate"] == "C3"
+    assert observations[-1].data["maximum"]["row_labels"] == {
+        "A": "x年级x班1"
+    }
+    assert report.recommended_action == "keep_plan"
+    assert report.suggested_header_plan == {
+        "sheet": "积分表",
+        "used_range": "A1:C4",
+        "data_range": "C3:C4",
+        "row_label_columns": ["A"],
+        "column_header_rows": [2],
+        "orientation": "records_by_rows_and_columns",
+    }
+    assert errors == []
 
 
 def test_rule_explorer_keeps_a_supported_plan_without_visual_call(tmp_path):
@@ -215,6 +341,142 @@ def test_visual_uncertainty_forces_inspect_render_visual_sequence(
     assert report.recommended_action == "clarify"
     assert report.used_visual_inspection is True
     assert report.premise_conflict == "Rows represent classes, not students."
+
+
+def test_repeated_unchanged_replans_force_visual_fallback(tmp_path, monkeypatch):
+    import tabrec_agent.exploration.graph as explorer_graph
+
+    _, table = _workbook(tmp_path)
+    spec = _request(table).current_query_spec
+    request = _request(table).model_copy(
+        update={
+            "previous_observations": [
+                ToolObservation(
+                    tool_name="replan",
+                    success=True,
+                    message="Replan retained the same plan.",
+                    data={"query_spec": spec.model_dump()},
+                ),
+                ToolObservation(
+                    tool_name="replan",
+                    success=True,
+                    message="Replan retained the same plan again.",
+                    data={"query_spec": spec.model_dump()},
+                ),
+            ]
+        }
+    )
+    actions = []
+    monkeypatch.setattr(explorer_graph, "_EXPLORER_APP", None)
+    monkeypatch.setattr(explorer_graph, "_visual_model_available", lambda config: True)
+    monkeypatch.setattr(
+        explorer_graph,
+        "_model_action",
+        lambda state: ExplorerAction(
+            tool_name="finish",
+            rationale="Model tried to finish without breaking the replan loop.",
+            args={},
+        ),
+    )
+
+    def fake_tool(action, request, config, observations, skill_prompt):
+        actions.append(action.tool_name)
+        if action.tool_name == "visual_inspect":
+            return ExplorerObservation(
+                tool_name="visual_inspect",
+                success=True,
+                message="Visual structure check completed.",
+                data={
+                    "status": "unresolved",
+                    "recommended_action": "replan",
+                    "target_table_indices": [0],
+                    "confidence": 0.75,
+                    "reason": "The previous plans ignored the visible axes.",
+                },
+            )
+        return ExplorerObservation(
+            tool_name=action.tool_name,
+            success=True,
+            message=f"{action.tool_name} completed",
+            data={"image_path": "/tmp/mock.png"}
+            if action.tool_name == "render_region"
+            else {},
+        )
+
+    monkeypatch.setattr(explorer_graph, "execute_explorer_tool", fake_tool)
+    report, _, _ = explorer_graph.run_spreadsheet_explorer(
+        request,
+        MainAgentConfig(
+            planner_provider="auto",
+            explorer_max_steps=3,
+            enable_visual_exploration=True,
+        ),
+    )
+
+    assert actions == ["inspect_region", "render_region", "visual_inspect"]
+    assert report.used_visual_inspection is True
+    assert report.reason == "The previous plans ignored the visible axes."
+
+
+def test_max_step_adds_one_out_of_budget_visual_recovery(tmp_path, monkeypatch):
+    import tabrec_agent.exploration.graph as explorer_graph
+
+    _, table = _workbook(tmp_path)
+    actions = []
+    monkeypatch.setattr(explorer_graph, "_EXPLORER_APP", None)
+    monkeypatch.setattr(explorer_graph, "_visual_model_available", lambda config: True)
+    monkeypatch.setattr(
+        explorer_graph,
+        "_model_action",
+        lambda state: ExplorerAction(
+            tool_name="search_cells",
+            rationale="Use the final normal step without resolving structure.",
+            args={"table_index": 0, "terms": ["班级"]},
+        ),
+    )
+
+    def fake_tool(action, request, config, observations, skill_prompt):
+        actions.append(action.tool_name)
+        if action.tool_name == "visual_inspect":
+            return ExplorerObservation(
+                tool_name="visual_inspect",
+                success=True,
+                message="The forced render resolved the visible axes.",
+                data={
+                    "status": "resolved",
+                    "recommended_action": "keep_plan",
+                    "target_table_indices": [0],
+                    "confidence": 0.9,
+                    "reason": "The forced render resolved the visible axes.",
+                },
+            )
+        return ExplorerObservation(
+            tool_name=action.tool_name,
+            success=True,
+            message=f"{action.tool_name} completed",
+            data={"image_path": "/tmp/max-step-render.png"}
+            if action.tool_name == "render_region"
+            else {},
+        )
+
+    monkeypatch.setattr(explorer_graph, "execute_explorer_tool", fake_tool)
+    report, _, _ = explorer_graph.run_spreadsheet_explorer(
+        _request(table),
+        MainAgentConfig(
+            planner_provider="auto",
+            explorer_max_steps=2,
+            enable_visual_exploration=True,
+        ),
+    )
+
+    assert actions == [
+        "inspect_region",
+        "search_cells",
+        "render_region",
+        "visual_inspect",
+    ]
+    assert report.used_visual_inspection is True
+    assert report.recommended_action == "keep_plan"
 
 
 def test_low_confidence_after_explorer_replan_clarifies_without_second_exploration(

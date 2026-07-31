@@ -112,7 +112,10 @@ http://127.0.0.1:5002
 - `frontend/` 静态页面；
 - `/api/health` 健康检查；
 - `/api/ask` 同步问答；
-- `/api/ask/stream` NDJSON 流式问答。
+- `/api/ask/stream` NDJSON 流式问答；
+- `/api/knowledge` 知识库与索引状态；
+- `/api/knowledge/upload` Excel 上传与异步入库；
+- `/api/knowledge/jobs/{job_id}` 入库任务状态。
 
 因此正常联调不需要再单独启动 `frontend/`。单独执行 `python -m http.server` 只适合查看静态样式；由于前端默认请求同源 `/api`，没有代理时不能连接 `5002` 后端。
 
@@ -171,6 +174,40 @@ curl -N -X POST http://127.0.0.1:5002/api/ask/stream \
 ```
 
 流式接口逐行返回真实 LangGraph 节点进度，最终发送 `result` 和 `done` 事件。
+
+## Excel 入库
+
+启动后点击左侧“知识库管理”，选择中文库或英文库，再上传 `.xlsx` 文件。后端会执行：
+
+```text
+校验文件和可见 Sheet
+→ 写入对应 knowledge root
+→ 按 Workbook 哈希识别新增、修改、删除和未变化文件
+→ 复用未变化 Chunk 的 Dense 向量
+→ 仅对新增或修改的 Chunk 调用 BGE-M3
+→ 使用全部 Chunk 快速重建 BM25，并重新组装 FAISS
+→ 构建成功后原子切换新索引
+→ 失败时恢复原 Excel 和旧索引
+```
+
+Dense Embedding 采用 Workbook 级增量更新，BM25 因全局 IDF 依赖会基于合并后的全部 Chunk 重建。BM25 是本地 CPU 统计，不调用模型；当前 4911 个 Chunk 实测约 2.2 秒。重建期间旧索引仍可回答问题，不要连续重复提交入库任务。
+
+默认单文件限制为 30 MB，可在 `.env.local` 调整：
+
+```dotenv
+TABREC_MAX_UPLOAD_MB=30
+```
+
+接口采用原始文件体上传，示例：
+
+```bash
+curl -X POST \
+  --data-binary @新增报表.xlsx \
+  -H 'Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' \
+  'http://127.0.0.1:5002/api/knowledge/upload?language=chinese&filename=%E6%96%B0%E5%A2%9E%E6%8A%A5%E8%A1%A8.xlsx'
+```
+
+接口返回 `202` 和 `job_id`，前端随后轮询 `/api/knowledge/jobs/{job_id}`。同名文件默认返回 `409`；确认覆盖时传入 `replace=true`。
 
 ## RAG 适配流程
 
@@ -284,6 +321,7 @@ Spreadsheet Explorer 有独立 State 和提示词，可调用：
 | `TABREC_EXPLORER_MODEL` | `qwen-plus` | Spreadsheet Explorer 决策模型 |
 | `TABREC_VISION_MODEL` | `qwen-vl-plus` | 必要时的表格区域视觉检查模型 |
 | `TABREC_MAX_TABLE_ROWS` | `5000` | 单张表最多物化行数 |
+| `TABREC_MAX_UPLOAD_MB` | `30` | 单个入库 Excel 的大小限制 |
 | `PORT` | `5002` | HTTP 服务端口 |
 
 ## 测试

@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from .schemas import (
     AgentError,
@@ -13,6 +13,7 @@ from .schemas import (
     QuerySpec,
     RAGContext,
     ReActAction,
+    RetrievalDisambiguation,
     RetrievalHit,
     TableCard,
     TableIR,
@@ -28,6 +29,9 @@ class AgentState(TypedDict, total=False):
     retrieval_hits: list[RetrievalHit]
     retrieved_table_cards: list[TableCard]
     retrieved_tables: list[TableIR]
+    retrieval_disambiguation: RetrievalDisambiguation
+    pending_disambiguation: dict[str, Any]
+    user_intervention_count: int
     rag_context: RAGContext
     task_route: TaskRoute
     react_step: int

@@ -1,6 +1,11 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class ConversationMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class InputPayload(BaseModel):
@@ -9,6 +14,24 @@ class InputPayload(BaseModel):
     index_name: str = "default"
     oracle_workbook_paths: list[str] = Field(default_factory=list)
     benchmark_id: str | None = None
+    conversation_id: str | None = None
+    conversation_history: list[ConversationMessage] = Field(default_factory=list)
+
+    def contextual_query(self, max_messages: int = 6) -> str:
+        """Return the current question with bounded history for LLM-facing nodes."""
+
+        history = self.conversation_history[-max_messages:]
+        if not history:
+            return self.user_query
+        lines = [
+            "当前问题（只回答这一问）：" + self.user_query,
+            "",
+            "同一会话的历史，仅用于理解指代、省略条件和追问：",
+        ]
+        for message in history:
+            label = "用户" if message.role == "user" else "助手"
+            lines.append(f"{label}：{message.content}")
+        return "\n".join(lines)
 
 
 class MainAgentConfig(BaseModel):
@@ -31,6 +54,18 @@ class MainAgentConfig(BaseModel):
     enable_visual_exploration: bool = True
     enable_llm_synthesis: bool = True
     enable_llm_review: bool = True
+    enable_retrieval_disambiguation: bool = True
+    retrieval_disambiguation_strategy: Literal["model", "score", "off"] = "model"
+    retrieval_disambiguation_score_ratio: float = Field(
+        default=0.92,
+        ge=0.0,
+        le=1.0,
+    )
+    retrieval_disambiguation_max_candidates: int = Field(default=3, ge=2, le=5)
+    max_user_interventions: int = Field(default=1, ge=0, le=3)
+    max_source_explorations: int = Field(default=1, ge=0, le=3)
+    enable_pandas_sandbox: bool = True
+    pandas_sandbox_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
 
 
 class WorkbookMeta(BaseModel):
@@ -86,11 +121,113 @@ class RetrievalHit(BaseModel):
     reason: str | None = None
 
 
+class TableSelectionCandidate(BaseModel):
+    table_id: str
+    workbook_id: str
+    sheet_name: str
+    title: str | None = None
+    score: float
+    summary: str = ""
+    columns: list[str] = Field(default_factory=list)
+
+
+class RetrievalDisambiguation(BaseModel):
+    required: bool = False
+    reason: str = ""
+    score_ratio: float | None = None
+    candidates: list[TableSelectionCandidate] = Field(default_factory=list)
+    selected_table_id: str | None = None
+    resolution: Literal["not_needed", "user_selected", "agent_continue"] = "not_needed"
+
+
 class RAGContext(BaseModel):
     query: str
     hits: list[RetrievalHit]
     table_cards: list[TableCard]
     context_text: str
+
+
+class DataFrameDeriveStep(BaseModel):
+    type: Literal["derive"] = "derive"
+    output_column: str = Field(min_length=1)
+    operator: Literal[
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "is_null",
+        "not_null",
+    ]
+    left_column: str = Field(min_length=1)
+    right_column: str | None = None
+    value: Any | None = None
+    normalize: Literal["auto", "text", "number", "date", "exact"] = "auto"
+
+
+class DataFrameFilterStep(BaseModel):
+    type: Literal["filter"] = "filter"
+    column: str = Field(min_length=1)
+    operator: Literal[
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "in",
+        "truthy",
+        "falsy",
+    ]
+    right_column: str | None = None
+    value: Any | None = None
+    normalize: Literal["auto", "text", "number", "date", "exact"] = "auto"
+
+
+class DataFrameRankStep(BaseModel):
+    type: Literal["rank"] = "rank"
+    by: str = Field(min_length=1)
+    order: Literal["asc", "desc"] = "desc"
+    limit: int = Field(default=1, ge=1, le=100)
+    keep_ties: bool = True
+    normalize: Literal["auto", "text", "number", "date", "exact"] = "auto"
+
+
+class DataFrameMetric(BaseModel):
+    name: str = Field(min_length=1)
+    operator: Literal["count", "sum", "mean", "min", "max", "nunique"]
+    column: str | None = None
+    unit: Literal["number", "count", "ratio", "percent"] = "number"
+
+
+class DataFrameAggregateStep(BaseModel):
+    type: Literal["aggregate"] = "aggregate"
+    metrics: list[DataFrameMetric] = Field(min_length=1)
+    group_by: list[str] = Field(default_factory=list)
+
+
+class DataFrameSelectStep(BaseModel):
+    type: Literal["select"] = "select"
+    columns: list[str] = Field(min_length=1)
+    distinct: bool = True
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+DataFrameStep = Annotated[
+    DataFrameDeriveStep
+    | DataFrameFilterStep
+    | DataFrameRankStep
+    | DataFrameAggregateStep
+    | DataFrameSelectStep,
+    Field(discriminator="type"),
+]
 
 
 class QuerySpec(BaseModel):
@@ -126,6 +263,9 @@ class QuerySpec(BaseModel):
         "ratio",
         "none",
     ] = "none"
+    dataframe_steps: list[DataFrameStep] = Field(default_factory=list)
+    execution_strategy: Literal["structured", "pandas_sandbox"] = "structured"
+    pandas_code: str = ""
     sort_by: str | None = None
     sort_order: Literal["asc", "desc"] = "desc"
     limit: int = Field(default=20, ge=1, le=100)
@@ -145,6 +285,14 @@ class QuerySpec(BaseModel):
     baseline_period: str | None = None
     output_format: str = "text"
     target_table_ids: list[str] = Field(default_factory=list)
+    source_action: Literal[
+        "use_table",
+        "explore_table",
+        "ask_user_select_table",
+        "clarify_query",
+    ] = "use_table"
+    source_question: str = ""
+    source_candidate_table_ids: list[str] = Field(default_factory=list)
     answer_instruction: str = ""
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     planner_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -185,10 +333,12 @@ class ReActAction(BaseModel):
         "replan",
         "execute_table_plan",
         "run_calculation",
+        "run_pandas_sandbox",
         "generate_chart",
         "profile_table",
         "analyze_relationship",
         "build_summary_evidence",
+        "ask_user_select_table",
         "ask_clarification",
         "finish",
     ]
@@ -206,6 +356,7 @@ class ToolObservation(BaseModel):
 class ExplorerAction(BaseModel):
     tool_name: Literal[
         "inspect_region",
+        "profile_grid",
         "search_cells",
         "render_region",
         "visual_inspect",

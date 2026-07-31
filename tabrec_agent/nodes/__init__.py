@@ -12,6 +12,7 @@ from .orchestration import (
 from .react_loop import execute_react_action, plan_react_action
 from .output_review import prepare_answer_repair, prepare_output_repair, review_output
 from .retrieve_tables import retrieve_tables
+from .resolve_retrieval_ambiguity import resolve_retrieval_ambiguity
 from .route_intent import route_intent
 from .synthesize import synthesize
 from .verify import verify
@@ -32,6 +33,7 @@ __all__ = [
     "prepare_answer_repair",
     "prepare_output_repair",
     "retrieve_tables",
+    "resolve_retrieval_ambiguity",
     "route_intent",
     "synthesize",
     "verify",

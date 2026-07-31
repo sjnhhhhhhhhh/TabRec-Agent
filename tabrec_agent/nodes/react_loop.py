@@ -5,12 +5,14 @@ import re
 from typing import Any
 
 import pandas as pd
+from langgraph.types import interrupt
 
 from tabrec_agent.analysis_tools import (
     analyze_relationship,
     build_summary_evidence,
     profile_table,
 )
+from tabrec_agent.pandas_sandbox import SandboxValidationError, run_pandas_code
 from tabrec_agent.plan_validation import assess_query_spec
 from tabrec_agent.schemas import (
     AgentError,
@@ -21,10 +23,15 @@ from tabrec_agent.schemas import (
     ExplorationReport,
     QuerySpec,
     ReActAction,
+    RetrievalDisambiguation,
     TaskRoute,
     ToolObservation,
 )
 from tabrec_agent.state import AgentState
+from tabrec_agent.nodes.resolve_retrieval_ambiguity import (
+    AGENT_CONTINUE,
+    build_table_selection_candidates,
+)
 
 
 def plan_react_action(state: AgentState) -> dict:
@@ -68,9 +75,12 @@ def plan_react_action(state: AgentState) -> dict:
                 ),
             ]
 
+    source_action = _model_source_action(state, spec)
     review = state.get("artifact_review")
-    explorer_replan_applied = _explorer_replan_applied(state)
-    if (
+    explorer_was_used = _explorer_was_used(state)
+    if source_action is not None:
+        action = source_action
+    elif (
         state.get("repair_feedback")
         and review is not None
         and review.repair_target in {"plan", "chart"}
@@ -79,10 +89,10 @@ def plan_react_action(state: AgentState) -> dict:
             tool_name="replan",
             rationale=state["repair_feedback"],
         )
-    elif (
-        explorer_replan_applied
-        and spec.confidence
+    elif explorer_was_used and (
+        spec.confidence
         < (config.exploration_confidence_threshold if config else 0.6)
+        or _failed_execution_after_explorer(state)
     ):
         report = state.get("exploration_report")
         action = ReActAction(
@@ -92,6 +102,10 @@ def plan_react_action(state: AgentState) -> dict:
                 "question": (
                     report.premise_conflict
                     if report and report.premise_conflict
+                    else spec.source_question
+                    if spec.source_question
+                    else spec.answer_instruction
+                    if spec.answer_instruction
                     else report.reason
                     if report
                     else "当前表格仍无法唯一确定问题，请补充对象、字段或时间范围。"
@@ -133,6 +147,8 @@ def execute_react_action(state: AgentState) -> dict:
         return _execute_table_plan(state, action)
     if action.tool_name == "run_calculation":
         return _run_calculation(state, action)
+    if action.tool_name == "run_pandas_sandbox":
+        return _run_pandas_sandbox(state, action)
     if action.tool_name == "generate_chart":
         return _generate_chart(state, action)
     if action.tool_name == "profile_table":
@@ -141,6 +157,8 @@ def execute_react_action(state: AgentState) -> dict:
         return _analyze_relationship(state, action)
     if action.tool_name == "build_summary_evidence":
         return _build_summary_evidence(state, action)
+    if action.tool_name == "ask_user_select_table":
+        return _ask_user_select_table(state, action)
     if action.tool_name == "ask_clarification":
         return _ask_clarification(state, action)
     return {
@@ -159,19 +177,26 @@ def _create_query_spec(state: AgentState) -> tuple[QuerySpec, str | None]:
             )
 
             if planner_available(config):
+                planned = plan_query(
+                    state["input"].contextual_query(),
+                    state["retrieved_tables"],
+                    state.get("retrieved_table_cards", []),
+                    config,
+                    retrieval_hits=state.get("retrieval_hits", []),
+                    operation_hint=(
+                        state.get("task_route").operation
+                        if state.get("task_route")
+                        else None
+                    ),
+                    observations=state.get("tool_observations", []),
+                    repair_feedback=state.get("repair_feedback", ""),
+                )
+                planned = _apply_user_selected_source(state, planned)
                 return (
-                    plan_query(
+                    assess_query_spec(
                         state["input"].user_query,
+                        planned,
                         state["retrieved_tables"],
-                        state.get("retrieved_table_cards", []),
-                        config,
-                        operation_hint=(
-                            state.get("task_route").operation
-                            if state.get("task_route")
-                            else None
-                        ),
-                        observations=state.get("tool_observations", []),
-                        repair_feedback=state.get("repair_feedback", ""),
                     ),
                     None,
                 )
@@ -183,14 +208,135 @@ def _create_query_spec(state: AgentState) -> tuple[QuerySpec, str | None]:
                 _rule_query_spec(state),
                 state["retrieved_tables"],
             )
-            return fallback, str(error)
+            return _apply_user_selected_source(state, fallback), str(error)
     return (
-        assess_query_spec(
-            state["input"].user_query,
-            _rule_query_spec(state),
-            state["retrieved_tables"],
+        _apply_user_selected_source(
+            state,
+            assess_query_spec(
+                state["input"].user_query,
+                _rule_query_spec(state),
+                state["retrieved_tables"],
+            ),
         ),
         None,
+    )
+
+
+def _model_source_action(
+    state: AgentState,
+    spec: QuerySpec,
+) -> ReActAction | None:
+    config = state.get("config")
+    if (
+        not config
+        or not config.enable_retrieval_disambiguation
+        or config.retrieval_disambiguation_strategy != "model"
+        or state["input"].oracle_workbook_paths
+    ):
+        return None
+
+    if _selected_source_observation(state) is not None:
+        return None
+
+    if spec.source_action == "clarify_query" or spec.operation == "clarify":
+        return ReActAction(
+            tool_name="ask_clarification",
+            rationale=spec.reason or "The user query lacks a required business constraint.",
+            args={
+                "question": spec.source_question
+                or spec.answer_instruction
+                or "请补充更具体的对象、指标或时间范围。"
+            },
+        )
+
+    if spec.source_action == "explore_table":
+        source_inspections = [
+            item
+            for item in state.get("tool_observations", [])
+            if item.tool_name == "inspect_table"
+            and item.success
+            and item.data.get("purpose") == "source_decision"
+        ]
+        if len(source_inspections) >= config.max_source_explorations:
+            return ReActAction(
+                tool_name="ask_clarification",
+                rationale=(
+                    "The bounded source inspection did not resolve the missing scope."
+                ),
+                args={
+                    "question": spec.source_question
+                    or spec.answer_instruction
+                    or "我已经检查了最可能的表格，但仍缺少具体对象、型号、指标或时间范围，请补充后再查询。"
+                },
+            )
+        table_index = _safe_table_index(spec.target_table_index, state)
+        return ReActAction(
+            tool_name="inspect_table",
+            rationale=spec.reason or "Inspect the most likely table before choosing.",
+            args={"table_index": table_index, "purpose": "source_decision"},
+        )
+
+    if spec.source_action != "ask_user_select_table":
+        return None
+    if state.get("user_intervention_count", 0) >= config.max_user_interventions:
+        return None
+
+    available_ids = {table.table_id for table in state.get("retrieved_tables", [])}
+    candidate_ids = [
+        table_id
+        for table_id in spec.source_candidate_table_ids
+        if table_id in available_ids
+    ]
+    if len(candidate_ids) < 2:
+        return None
+    return ReActAction(
+        tool_name="ask_user_select_table",
+        rationale=spec.reason or "Multiple data sources remain materially plausible.",
+        args={
+            "question": spec.source_question or "这次问题应该使用哪张表？",
+            "candidate_table_ids": candidate_ids,
+        },
+    )
+
+
+def _selected_source_observation(state: AgentState) -> ToolObservation | None:
+    return next(
+        (
+            item
+            for item in reversed(state.get("tool_observations", []))
+            if item.tool_name == "user_table_selection" and item.success
+        ),
+        None,
+    )
+
+
+def _apply_user_selected_source(
+    state: AgentState,
+    spec: QuerySpec,
+) -> QuerySpec:
+    observation = _selected_source_observation(state)
+    if observation is None:
+        return spec
+    selected_table_id = str(observation.data.get("selected_table_id") or "")
+    selected_index = next(
+        (
+            index
+            for index, table in enumerate(state.get("retrieved_tables", []))
+            if table.table_id == selected_table_id
+        ),
+        None,
+    )
+    if selected_index is None:
+        return spec
+    return spec.model_copy(
+        update={
+            "target_table_index": selected_index,
+            "target_table_indices": [selected_index],
+            "target_table_ids": [selected_table_id],
+            "combine_mode": "single",
+            "source_action": "use_table",
+            "source_candidate_table_ids": [],
+        }
     )
 
 
@@ -201,7 +347,14 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
     threshold = config.exploration_confidence_threshold if config else 0.6
     if state.get("repair_feedback"):
         return True
-    if spec.operation == "clarify" or spec.confidence < threshold:
+    model_owns_source_decision = bool(
+        config and config.retrieval_disambiguation_strategy == "model"
+    )
+    if spec.operation == "clarify":
+        return True
+    if spec.confidence < threshold and (
+        not model_owns_source_decision or spec.structural_confidence < threshold
+    ):
         return True
     if state.get("exploration_report") is None:
         target_indices = spec.target_table_indices or [spec.target_table_index]
@@ -217,13 +370,25 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
         item
         for item in state.get("tool_observations", [])
         if item.tool_name
-        in {"execute_table_plan", "run_calculation", "generate_chart"}
+        in {
+            "execute_table_plan",
+            "run_calculation",
+            "run_pandas_sandbox",
+            "generate_chart",
+        }
         and not item.success
     ]
     return bool(failed)
 
 
-def _explorer_replan_applied(state: AgentState) -> bool:
+def _explorer_was_used(state: AgentState) -> bool:
+    return any(
+        item.tool_name == "spreadsheet_explorer"
+        for item in state.get("tool_observations", [])
+    )
+
+
+def _failed_execution_after_explorer(state: AgentState) -> bool:
     observations = state.get("tool_observations", [])
     explorer_index = next(
         (
@@ -236,7 +401,14 @@ def _explorer_replan_applied(state: AgentState) -> bool:
     if explorer_index is None:
         return False
     return any(
-        item.tool_name == "replan"
+        item.tool_name
+        in {
+            "execute_table_plan",
+            "run_calculation",
+            "run_pandas_sandbox",
+            "generate_chart",
+        }
+        and not item.success
         for item in observations[explorer_index + 1 :]
     )
 
@@ -254,7 +426,7 @@ def _run_spreadsheet_explorer_action(
             for issue in table.metadata.get("parser_issues", [])
         )
     request = ExplorationRequest(
-        user_query=state["input"].user_query,
+        user_query=state["input"].contextual_query(),
         candidate_tables=state.get("retrieved_tables", []),
         current_query_spec=spec,
         parser_issues=parser_issues,
@@ -396,6 +568,50 @@ def _default_action_for_spec(
 ) -> ReActAction:
     observations = state.get("tool_observations", [])
     target_index = _safe_table_index(spec.target_table_index, state)
+    if (
+        spec.execution_strategy == "pandas_sandbox"
+        and spec.pandas_code
+        and state.get("config")
+        and state["config"].enable_pandas_sandbox
+    ):
+        if any(
+            item.tool_name == "run_pandas_sandbox" and item.success
+            for item in observations
+        ):
+            return ReActAction(
+                tool_name="finish",
+                rationale="The bounded Pandas sandbox already produced a result.",
+            )
+        return ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Execute the validated complex DataFrame plan in the sandbox.",
+            args={
+                "table_index": target_index,
+                "table_indices": spec.target_table_indices or [target_index],
+            },
+        )
+    if spec.dataframe_steps and spec.dataframe_steps[-1].type in {
+        "aggregate",
+        "select",
+    }:
+        tool_name = (
+            "run_calculation"
+            if spec.operation == "calculate"
+            else "execute_table_plan"
+        )
+        if any(item.tool_name == tool_name and item.success for item in observations):
+            return ReActAction(
+                tool_name="finish",
+                rationale="The deterministic DataFrame plan already succeeded.",
+            )
+        return ReActAction(
+            tool_name=tool_name,
+            rationale="Execute the validated DataFrame plan with deterministic tools.",
+            args={
+                "table_index": target_index,
+                "table_indices": spec.target_table_indices or [target_index],
+            },
+        )
     if spec.operation == "analyze":
         return _next_analysis_action(state, spec)
     if spec.operation == "clarify":
@@ -476,16 +692,21 @@ def _normalize_execution_action(
     action: ReActAction,
     spec: QuerySpec,
 ) -> ReActAction:
-    expected = {
+    expected = (
+        "run_pandas_sandbox"
+        if spec.execution_strategy == "pandas_sandbox" and spec.pandas_code
+        else {
         "visualize": "generate_chart",
         "calculate": "run_calculation",
         "lookup": "execute_table_plan",
         "compare": "execute_table_plan",
         "summarize": "execute_table_plan",
-    }.get(spec.operation)
+        }.get(spec.operation)
+    )
     execution_tools = {
         "execute_table_plan",
         "run_calculation",
+        "run_pandas_sandbox",
         "generate_chart",
     }
     if expected and action.tool_name in execution_tools and action.tool_name != expected:
@@ -610,9 +831,13 @@ def _inspect_table(state: AgentState, action: ReActAction) -> dict:
             "sample_rows": table.rows[:5],
             "parser": table.metadata.get("parser"),
             "header_rows": table.metadata.get("header_rows"),
+            "purpose": action.args.get("purpose"),
         },
     )
-    return _append_observation(state, observation)
+    updates = _append_observation(state, observation)
+    if action.args.get("purpose") == "source_decision":
+        updates["query_spec"] = None
+    return updates
 
 
 def _profile_table(state: AgentState, action: ReActAction) -> dict:
@@ -887,6 +1112,17 @@ def _replan(state: AgentState, action: ReActAction) -> dict:
 
 def _execute_table_plan(state: AgentState, action: ReActAction) -> dict:
     spec = state["query_spec"]
+    if spec.operation == "compare" and spec.aggregation in {
+        "growth",
+        "difference",
+        "ratio",
+    }:
+        return _execute_compare(state, spec)
+    if spec.dataframe_steps and spec.dataframe_steps[-1].type in {
+        "aggregate",
+        "select",
+    }:
+        return _execute_dataframe_calculation(state, action, spec)
     if spec.operation == "compare":
         return _execute_compare(state, spec)
 
@@ -1207,6 +1443,9 @@ def _lookup_result_value(frame: pd.DataFrame, answer_columns: list[str]) -> str:
 
 def _run_calculation(state: AgentState, action: ReActAction) -> dict:
     spec = state["query_spec"]
+    if spec.dataframe_steps:
+        return _execute_dataframe_calculation(state, action, spec)
+
     table_index = _safe_table_index(action.args.get("table_index", 0), state)
     table = state["retrieved_tables"][table_index]
     frame = _prepared_frame(table, spec)
@@ -1327,6 +1566,646 @@ def _run_calculation(state: AgentState, action: ReActAction) -> dict:
     }
 
 
+def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
+    spec = state["query_spec"]
+    config = state.get("config")
+    if not config or not config.enable_pandas_sandbox:
+        return _failed_tool(
+            state,
+            "run_pandas_sandbox",
+            "Pandas sandbox is disabled by configuration.",
+            {},
+        )
+
+    table_indices = spec.target_table_indices or [
+        _safe_table_index(action.args.get("table_index", spec.target_table_index), state)
+    ]
+    table_indices = list(
+        dict.fromkeys(_safe_table_index(index, state) for index in table_indices)
+    )
+    frames: list[pd.DataFrame] = []
+    sandbox_tables: dict[str, list[dict[str, Any]]] = {}
+    sandbox_aliases: dict[str, str] = {}
+    for position, table_index in enumerate(table_indices):
+        table = state["retrieved_tables"][table_index]
+        frame = _prepared_frame(table, spec)
+        frame["_source_table_id"] = table.table_id
+        frame["来源工作簿"] = _workbook_name(table.workbook_id)
+        frame["来源工作表"] = table.sheet_name
+        frame["来源行"] = frame["_source_row"]
+        frames.append(frame)
+        canonical_name = f"table_{position}"
+        sandbox_tables[canonical_name] = frame.to_dict(orient="records")
+        sandbox_aliases[table.table_id] = canonical_name
+
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    if combined.empty:
+        return _failed_tool(
+            state,
+            "run_pandas_sandbox",
+            "No rows remain after applying the planned filters.",
+            {"filters": spec.filter_conditions, "table_indices": table_indices},
+        )
+
+    try:
+        sandbox_result = run_pandas_code(
+            spec.pandas_code,
+            sandbox_tables,
+            aliases=sandbox_aliases,
+            timeout_seconds=config.pandas_sandbox_timeout_seconds,
+        )
+    except SandboxValidationError as error:
+        return _failed_tool(
+            state,
+            "run_pandas_sandbox",
+            str(error),
+            {"operation": "pandas_sandbox", "table_indices": table_indices},
+        )
+    if not sandbox_result.success:
+        return _failed_tool(
+            state,
+            "run_pandas_sandbox",
+            sandbox_result.error or "Pandas sandbox execution failed.",
+            {
+                "operation": "pandas_sandbox",
+                "table_indices": table_indices,
+                "available_columns": list(combined.columns),
+            },
+        )
+
+    result_rows = sandbox_result.result_rows
+    evidence_frame = pd.DataFrame.from_records(sandbox_result.evidence_rows)
+    has_lineage = bool(
+        not evidence_frame.empty
+        and {"_source_table_id", "_source_row"}.issubset(evidence_frame.columns)
+    )
+    if not has_lineage:
+        evidence_frame = combined.head(min(spec.limit, 20)).copy()
+    evidence_rows = _records(evidence_frame)
+    citations = _citations_from_union_frame(evidence_frame)
+    message = _sandbox_result_message(result_rows)
+    observation = ToolObservation(
+        tool_name="run_pandas_sandbox",
+        success=bool(result_rows),
+        message=message,
+        data={
+            "operation": "pandas_sandbox",
+            "table_indices": table_indices,
+            "tables_used": len(table_indices),
+            "rows_used": len(combined),
+            "result_type": sandbox_result.result_type,
+            "result_rows": result_rows,
+            "evidence_rows": evidence_rows,
+            "evidence_fallback": not has_lineage,
+            "truncated": sandbox_result.truncated,
+            "code_preview": spec.pandas_code[:1200],
+        },
+    )
+    trace = [
+        AgentTraceStep(
+            step=state.get("react_step", 0),
+            thought="Execute a validated read-only Pandas program in a bounded process.",
+            action="run_pandas_sandbox",
+            observation=message,
+        )
+    ]
+    result = ComputeResult(
+        value=message,
+        intermediate_steps=_plan_steps(spec, len(combined))
+        + [
+            f"pandas sandbox: {sandbox_result.result_type}; tables={len(table_indices)}",
+            f"result rows: {len(result_rows)}; truncated={sandbox_result.truncated}",
+        ],
+        cited_cells=citations,
+        success=bool(result_rows),
+        error=None if result_rows else "Pandas sandbox returned no result rows.",
+        trace=trace,
+    )
+
+    if spec.operation == "visualize":
+        x_column = spec.x_column or spec.group_by
+        y_column = spec.y_column or spec.value_column or spec.metric
+        if (
+            x_column
+            and y_column
+            and result_rows
+            and all(x_column in row and y_column in row for row in result_rows)
+        ):
+            chart_observation = ToolObservation(
+                tool_name="generate_chart",
+                success=True,
+                message=(
+                    f"Prepared {spec.chart_type} chart from Pandas sandbox output "
+                    f"using x={x_column}, y={y_column}."
+                ),
+                data={
+                    "chart_type": spec.chart_type,
+                    "x_column": x_column,
+                    "y_column": y_column,
+                    "x_axis_label": spec.x_axis_label or x_column,
+                    "y_axis_label": spec.y_axis_label or y_column,
+                    "title": spec.chart_title or f"{y_column}（按{x_column}）",
+                    "rows": result_rows,
+                    "source": "pandas_sandbox",
+                },
+            )
+            result.value = f"已生成 {spec.chart_type} 图，共 {len(result_rows)} 个数据点。"
+            return {
+                "tool_observations": [
+                    *state.get("tool_observations", []),
+                    observation,
+                    chart_observation,
+                ],
+                "route_history": [
+                    *state.get("route_history", []),
+                    "execute_action:run_pandas_sandbox",
+                    "execute_action:generate_chart",
+                ],
+                "compute_result": result,
+            }
+
+    return {
+        **_append_observation(state, observation),
+        "compute_result": result,
+    }
+
+
+def _sandbox_result_message(result_rows: list[dict[str, Any]]) -> str:
+    if not result_rows:
+        return "Pandas 沙箱没有返回结果。"
+    visible_rows = [
+        {
+            str(key): value
+            for key, value in row.items()
+            if not str(key).startswith("_source_")
+        }
+        for row in result_rows
+    ]
+    if len(visible_rows) == 1 and len(visible_rows[0]) == 1:
+        key, value = next(iter(visible_rows[0].items()))
+        return f"{key}：{value}"
+    return "分析结果：" + json.dumps(
+        visible_rows,
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def _execute_dataframe_calculation(
+    state: AgentState,
+    action: ReActAction,
+    spec: QuerySpec,
+) -> dict:
+    table_indices = spec.target_table_indices or [
+        _safe_table_index(action.args.get("table_index", spec.target_table_index), state)
+    ]
+    table_indices = list(
+        dict.fromkeys(_safe_table_index(index, state) for index in table_indices)
+    )
+    frames: list[pd.DataFrame] = []
+    for table_index in table_indices:
+        table = state["retrieved_tables"][table_index]
+        frame = _prepared_frame(table, spec)
+        frame["_source_table_id"] = table.table_id
+        frame["来源工作簿"] = _workbook_name(table.workbook_id)
+        frame["来源工作表"] = table.sheet_name
+        frame["来源行"] = frame["_source_row"]
+        frames.append(frame)
+
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    if combined.empty:
+        return _failed_tool(
+            state,
+            "run_calculation",
+            "No rows remain after applying the planned filters.",
+            {"filters": spec.filter_conditions, "table_indices": table_indices},
+        )
+
+    working = combined
+    candidate_evidence = combined
+    derived_columns: list[str] = []
+    terminal_step = None
+    metric_units: dict[str, str] = {}
+    try:
+        for step in spec.dataframe_steps:
+            if step.type == "derive":
+                working = working.copy()
+                working[step.output_column] = _execute_derive_step(working, step)
+                derived_columns.append(step.output_column)
+            elif step.type == "filter":
+                working = _execute_filter_step(working, step)
+            elif step.type == "rank":
+                candidate_evidence = working.copy()
+                working = _execute_rank_step(working, step)
+            else:
+                terminal_step = step
+        if terminal_step is None:
+            raise ValueError("DataFrame plan has no aggregate/select step.")
+        if terminal_step.type == "aggregate":
+            result_rows, metric_units = _execute_aggregate_step(working, terminal_step)
+        else:
+            result_rows = _execute_select_step(working, terminal_step)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as error:
+        return _failed_tool(
+            state,
+            "run_calculation",
+            str(error),
+            {
+                "operation": "dataframe_plan",
+                "table_indices": table_indices,
+                "available_columns": list(combined.columns),
+            },
+        )
+
+    if terminal_step.type == "aggregate":
+        group_by = terminal_step.group_by
+        message = _dataframe_calculation_message(
+            result_rows,
+            group_by,
+            metric_units,
+        )
+    else:
+        group_by = []
+        message = "比较结果：" + json.dumps(
+            result_rows,
+            ensure_ascii=False,
+            default=str,
+        )
+    evidence = _dataframe_result_evidence(
+        working,
+        candidate_evidence,
+        derived_columns,
+        spec.limit,
+    )
+    citations = _citations_from_union_frame(evidence)
+    evidence_rows = _records(evidence)
+    result = ComputeResult(
+        value=message,
+        intermediate_steps=_plan_steps(spec, len(combined))
+        + [
+            f"derive: {', '.join(derived_columns) or 'none'}",
+            (
+                f"terminal {terminal_step.type} over {len(working)} selected rows"
+            ),
+        ],
+        cited_cells=citations,
+        success=bool(result_rows),
+        error=None if result_rows else "DataFrame aggregation returned no rows.",
+        trace=[
+            AgentTraceStep(
+                step=state.get("react_step", 0),
+                thought="Execute a bounded multi-step DataFrame plan over all selected rows.",
+                action="run_calculation",
+                observation=message,
+            )
+        ],
+    )
+    observation = ToolObservation(
+        tool_name="run_calculation",
+        success=result.success,
+        message=message,
+        data={
+            "operation": "dataframe_plan",
+            "table_indices": table_indices,
+            "tables_used": len(table_indices),
+            "rows_used": len(combined),
+            "rows_selected": len(working),
+            "derived_columns": derived_columns,
+            "metric_units": metric_units,
+            "group_by": group_by,
+            "result_rows": result_rows,
+            "evidence_rows": evidence_rows,
+            "filters": spec.filter_conditions,
+        },
+    )
+    return {
+        **_append_observation(state, observation),
+        "compute_result": result,
+    }
+
+
+def _execute_derive_step(frame: pd.DataFrame, step: Any) -> pd.Series:
+    if step.left_column not in frame.columns:
+        raise ValueError(f"Derived column source is unavailable: {step.left_column}")
+    left = frame[step.left_column]
+    if step.operator == "is_null":
+        return left.isna()
+    if step.operator == "not_null":
+        return left.notna()
+
+    if step.right_column:
+        if step.right_column not in frame.columns:
+            raise ValueError(
+                f"Derived column source is unavailable: {step.right_column}"
+            )
+        right: Any = frame[step.right_column]
+    else:
+        right = step.value
+
+    if step.operator in {"eq", "ne", "gt", "gte", "lt", "lte", "contains"}:
+        return _dataframe_comparison_mask(
+            left,
+            right,
+            step.operator,
+            step.normalize,
+            frame.index,
+        )
+
+    left_numeric = _numeric_operand(left)
+    right_numeric = _numeric_operand(right, index=frame.index)
+    if step.operator == "add":
+        return left_numeric + right_numeric
+    if step.operator == "subtract":
+        return left_numeric - right_numeric
+    if step.operator == "multiply":
+        return left_numeric * right_numeric
+    if step.operator == "divide":
+        if isinstance(right_numeric, pd.Series):
+            right_numeric = right_numeric.mask(right_numeric == 0)
+        elif right_numeric == 0:
+            raise ValueError("Cannot divide by zero in a derived column.")
+        return left_numeric / right_numeric
+    raise ValueError(f"Unsupported derive operator: {step.operator}")
+
+
+def _execute_filter_step(frame: pd.DataFrame, step: Any) -> pd.DataFrame:
+    if step.column not in frame.columns:
+        raise ValueError(f"Filter column is unavailable: {step.column}")
+    left = frame[step.column]
+    if step.operator == "truthy":
+        mask = _truthy_series(left)
+    elif step.operator == "falsy":
+        mask = ~_truthy_series(left)
+    else:
+        if step.right_column:
+            if step.right_column not in frame.columns:
+                raise ValueError(f"Filter column is unavailable: {step.right_column}")
+            right: Any = frame[step.right_column]
+        else:
+            right = step.value
+        mask = _dataframe_comparison_mask(
+            left,
+            right,
+            step.operator,
+            step.normalize,
+            frame.index,
+        )
+    return frame[mask.fillna(False)].copy()
+
+
+def _execute_rank_step(frame: pd.DataFrame, step: Any) -> pd.DataFrame:
+    if step.by not in frame.columns:
+        raise ValueError(f"Rank column is unavailable: {step.by}")
+    if frame.empty:
+        return frame.copy()
+    mode = _resolve_dataframe_mode(frame[step.by], None, step.normalize)
+    ranked = frame.copy()
+    ranked["_rank_value"] = _normalize_dataframe_operand(frame[step.by], mode)
+    ranked = ranked[ranked["_rank_value"].notna()].sort_values(
+        "_rank_value",
+        ascending=step.order == "asc",
+        kind="mergesort",
+    )
+    if ranked.empty:
+        raise ValueError(f"Rank column has no comparable values: {step.by}")
+    if not step.keep_ties or len(ranked) <= step.limit:
+        return ranked.head(step.limit).drop(columns=["_rank_value"])
+    threshold = ranked.iloc[step.limit - 1]["_rank_value"]
+    mask = (
+        ranked["_rank_value"] <= threshold
+        if step.order == "asc"
+        else ranked["_rank_value"] >= threshold
+    )
+    return ranked[mask].drop(columns=["_rank_value"])
+
+
+def _execute_select_step(frame: pd.DataFrame, step: Any) -> list[dict[str, Any]]:
+    missing = [column for column in step.columns if column not in frame.columns]
+    if missing:
+        raise ValueError(f"Select columns are unavailable: {missing}")
+    selected = frame[step.columns]
+    if step.distinct:
+        selected = selected.drop_duplicates()
+    return _records(selected.head(step.limit))
+
+
+def _dataframe_comparison_mask(
+    left: pd.Series,
+    right: Any,
+    operator: str,
+    requested_mode: str,
+    index: pd.Index,
+) -> pd.Series:
+    if operator == "in":
+        values = right if isinstance(right, list) else [right]
+        mode = _resolve_dataframe_mode(left, values, requested_mode)
+        normalized_left = _normalize_dataframe_operand(left, mode)
+        normalized_values = {
+            _normalize_dataframe_operand(value, mode) for value in values
+        }
+        return normalized_left.isin(normalized_values)
+
+    mode = _resolve_dataframe_mode(left, right, requested_mode)
+    left_value = _normalize_dataframe_operand(left, mode)
+    right_value = _normalize_dataframe_operand(right, mode)
+    if operator == "contains":
+        if isinstance(right_value, pd.Series):
+            return pd.Series(
+                [
+                    str(needle) in str(haystack)
+                    for haystack, needle in zip(left_value, right_value)
+                ],
+                index=index,
+            )
+        return left_value.astype(str).str.contains(
+            str(right_value),
+            regex=False,
+            na=False,
+        )
+    if operator == "eq":
+        return left_value.eq(right_value).fillna(False)
+    if operator == "ne":
+        return left_value.ne(right_value).fillna(True)
+    if operator == "gt":
+        return left_value.gt(right_value).fillna(False)
+    if operator == "gte":
+        return left_value.ge(right_value).fillna(False)
+    if operator == "lt":
+        return left_value.lt(right_value).fillna(False)
+    if operator == "lte":
+        return left_value.le(right_value).fillna(False)
+    raise ValueError(f"Unsupported comparison operator: {operator}")
+
+
+def _resolve_dataframe_mode(left: pd.Series, right: Any, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    non_empty = left[left.notna() & left.astype(str).str.strip().ne("")]
+    if non_empty.empty:
+        return "text"
+    numeric = _numeric_series(non_empty).notna().sum()
+    if numeric == len(non_empty):
+        return "number"
+    dates = non_empty.map(_as_date).notna().sum()
+    if dates == len(non_empty):
+        return "date"
+    return "text"
+
+
+def _normalize_dataframe_operand(value: Any, mode: str) -> Any:
+    if isinstance(value, pd.Series):
+        if mode == "exact":
+            return value
+        if mode == "number":
+            return _numeric_series(value)
+        if mode == "date":
+            return pd.to_datetime(value.map(_as_date), errors="coerce")
+        return value.map(_canonical_dataframe_value)
+    if mode == "exact":
+        return value
+    if mode == "number":
+        return _as_number(value)
+    if mode == "date":
+        parsed = _as_date(value)
+        return pd.to_datetime(parsed, errors="coerce")
+    return _canonical_dataframe_value(value)
+
+
+def _truthy_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return series.fillna(False)
+    normalized = series.astype(str).str.strip().str.casefold()
+    return normalized.isin({"true", "1", "yes", "y", "是", "正确", "通过"})
+
+
+def _canonical_dataframe_value(value: Any) -> str:
+    if pd.isna(value):
+        return ""
+    text = re.sub(r"\s+", " ", str(value)).strip().casefold()
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", text.replace(",", "")):
+        number = float(text.replace(",", ""))
+        return str(int(number)) if number.is_integer() else f"{number:g}"
+    return text
+
+
+def _numeric_operand(value: Any, index: pd.Index | None = None) -> Any:
+    if isinstance(value, pd.Series):
+        return _numeric_series(value)
+    number = _as_number(value)
+    if number is None:
+        raise ValueError(f"Value is not numeric: {value!r}")
+    if index is None:
+        return number
+    return pd.Series(number, index=index, dtype="float64")
+
+
+def _execute_aggregate_step(
+    frame: pd.DataFrame,
+    step: Any,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    metric_units = {metric.name: metric.unit for metric in step.metrics}
+    if not step.group_by:
+        return [
+            {
+                metric.name: _aggregate_metric(frame, metric)
+                for metric in step.metrics
+            }
+        ], metric_units
+
+    missing = [column for column in step.group_by if column not in frame.columns]
+    if missing:
+        raise ValueError(f"Group-by columns are unavailable: {missing}")
+    group_key: Any = step.group_by[0] if len(step.group_by) == 1 else step.group_by
+    rows: list[dict[str, Any]] = []
+    for keys, group in frame.groupby(group_key, dropna=False, sort=False):
+        key_values = (keys,) if len(step.group_by) == 1 else keys
+        row = dict(zip(step.group_by, key_values))
+        row.update(
+            {
+                metric.name: _aggregate_metric(group, metric)
+                for metric in step.metrics
+            }
+        )
+        rows.append(row)
+    return rows, metric_units
+
+
+def _aggregate_metric(frame: pd.DataFrame, metric: Any) -> int | float:
+    if metric.operator == "count" and not metric.column:
+        return int(len(frame))
+    if not metric.column or metric.column not in frame.columns:
+        raise ValueError(f"Metric column is unavailable: {metric.column}")
+    series = frame[metric.column]
+    if metric.operator == "count":
+        return int(series.notna().sum())
+    if metric.operator == "nunique":
+        return int(series.nunique(dropna=True))
+    numeric = (
+        series.astype("float64")
+        if pd.api.types.is_bool_dtype(series.dtype)
+        else _numeric_series(series)
+    ).dropna()
+    if numeric.empty:
+        raise ValueError(f"Metric column has no numeric values: {metric.column}")
+    if metric.operator == "sum":
+        return float(numeric.sum())
+    if metric.operator == "mean":
+        return float(numeric.mean())
+    if metric.operator == "min":
+        return float(numeric.min())
+    if metric.operator == "max":
+        return float(numeric.max())
+    raise ValueError(f"Unsupported metric operator: {metric.operator}")
+
+
+def _dataframe_calculation_message(
+    rows: list[dict[str, Any]],
+    group_by: list[str],
+    metric_units: dict[str, str],
+) -> str:
+    def render(name: str, value: Any) -> str:
+        if name in group_by:
+            return f"{name}={value}"
+        unit = metric_units.get(name, "number")
+        if unit == "percent":
+            return f"{name}={float(value) * 100:.2f}%"
+        if unit == "count":
+            return f"{name}={int(value)}"
+        if isinstance(value, float):
+            return f"{name}={value:.4g}"
+        return f"{name}={value}"
+
+    rendered = ["，".join(render(name, value) for name, value in row.items()) for row in rows]
+    if group_by:
+        return f"已完成 {len(rows)} 组统计：" + "；".join(rendered)
+    return rendered[0] if rendered else "没有可用的聚合结果。"
+
+
+def _dataframe_result_evidence(
+    selected: pd.DataFrame,
+    candidates: pd.DataFrame,
+    derived_columns: list[str],
+    limit: int,
+) -> pd.DataFrame:
+    evidence_limit = min(max(limit, 1), 20)
+    frame = pd.concat([selected, candidates], axis=0)
+    frame = frame.loc[~frame.index.duplicated(keep="first")]
+    false_rows = pd.DataFrame()
+    boolean_columns = [
+        column
+        for column in derived_columns
+        if column in frame.columns and pd.api.types.is_bool_dtype(frame[column].dtype)
+    ]
+    if boolean_columns:
+        false_rows = frame[~frame[boolean_columns[0]]].head(evidence_limit)
+    if len(false_rows) >= evidence_limit:
+        return false_rows
+    remaining = frame.drop(index=false_rows.index, errors="ignore").head(
+        evidence_limit - len(false_rows)
+    )
+    return pd.concat([false_rows, remaining])
+
+
 def _execute_grouped_calculation(
     state: AgentState,
     table: Any,
@@ -1443,7 +2322,7 @@ def _aggregate_frame(
     target = float(target_row["_numeric_value"])
     evidence = pd.DataFrame([baseline_row, target_row])
     if aggregation == "difference":
-        return target - baseline, evidence, None
+        return round(target - baseline, 12), evidence, None
     if aggregation == "ratio":
         if baseline == 0:
             raise ValueError("Cannot calculate ratio with a zero baseline.")
@@ -1606,6 +2485,11 @@ def _generate_chart(state: AgentState, action: ReActAction) -> dict:
 
 
 def _execute_compare(state: AgentState, spec: QuerySpec) -> dict:
+    if spec.dataframe_steps:
+        return _execute_dataframe_calculation(state, state["pending_action"], spec)
+    if spec.aggregation in {"growth", "difference", "ratio"}:
+        return _run_calculation(state, state["pending_action"])
+
     indices = spec.target_table_indices or [spec.target_table_index]
     indices = [
         _safe_table_index(index, state)
@@ -1996,6 +2880,100 @@ def _failed_tool(
         **_append_observation(state, observation),
         "compute_result": result,
     }
+
+
+def _ask_user_select_table(state: AgentState, action: ReActAction) -> dict:
+    config = state.get("config")
+    limit = config.retrieval_disambiguation_max_candidates if config else 3
+    requested_ids = {
+        str(table_id)
+        for table_id in action.args.get("candidate_table_ids", [])
+        if table_id
+    }
+    candidates = [
+        candidate
+        for candidate in build_table_selection_candidates(
+            state.get("retrieval_hits", []),
+            state.get("retrieved_table_cards", []),
+            state.get("retrieved_tables", []),
+            limit=limit,
+        )
+        if not requested_ids or candidate.table_id in requested_ids
+    ]
+    if len(candidates) < 2:
+        observation = ToolObservation(
+            tool_name="user_table_selection",
+            success=True,
+            message="Fewer than two valid source candidates remain; Agent will continue.",
+            data={"agent_continue": True, "reason": "insufficient_candidates"},
+        )
+        return {
+            **_append_observation(state, observation),
+            "query_spec": None,
+            "user_intervention_count": state.get("user_intervention_count", 0) + 1,
+        }
+
+    selection = interrupt(
+        {
+            "kind": "table_selection",
+            "decision_source": "planner",
+            "question": action.args.get("question") or "这次问题应该使用哪张表？",
+            "reason": action.rationale,
+            "candidates": [candidate.model_dump() for candidate in candidates],
+            "allow_agent_continue": True,
+        }
+    )
+    selected_table_id = _selected_table_id(selection)
+    candidate_ids = {candidate.table_id for candidate in candidates}
+    agent_continue = selected_table_id not in candidate_ids
+    if agent_continue:
+        selected_table_id = ""
+
+    selected_index = next(
+        (
+            index
+            for index, table in enumerate(state.get("retrieved_tables", []))
+            if table.table_id == selected_table_id
+        ),
+        None,
+    )
+    observation = ToolObservation(
+        tool_name="user_table_selection",
+        success=True,
+        message=(
+            "User asked the Agent to continue choosing the source."
+            if agent_continue
+            else f"User selected table {selected_table_id}."
+        ),
+        data={
+            "selected_table_id": selected_table_id or None,
+            "selected_table_index": selected_index,
+            "agent_continue": agent_continue,
+            "question": action.args.get("question") or "",
+        },
+    )
+    disambiguation = RetrievalDisambiguation(
+        required=False,
+        reason=action.rationale,
+        candidates=candidates,
+        selected_table_id=selected_table_id or None,
+        resolution="agent_continue" if agent_continue else "user_selected",
+    )
+    return {
+        **_append_observation(state, observation),
+        "query_spec": None,
+        "compute_result": None,
+        "retrieval_disambiguation": disambiguation,
+        "user_intervention_count": state.get("user_intervention_count", 0) + 1,
+    }
+
+
+def _selected_table_id(selection: Any) -> str:
+    if isinstance(selection, dict):
+        return str(selection.get("selected_table_id") or AGENT_CONTINUE)
+    if isinstance(selection, str):
+        return selection
+    return AGENT_CONTINUE
 
 
 def _ask_clarification(state: AgentState, action: ReActAction) -> dict:

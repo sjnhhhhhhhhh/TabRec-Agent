@@ -1,12 +1,19 @@
 const API_ENDPOINT = "/api/ask";
 const STREAM_ENDPOINT = "/api/ask/stream";
 const HEALTH_ENDPOINT = "/api/health";
+const KNOWLEDGE_ENDPOINT = "/api/knowledge";
+const KNOWLEDGE_UPLOAD_ENDPOINT = "/api/knowledge/upload";
 
 const state = {
   mode: "react",
   conversations: [],
   activeConversationId: null,
   isStreaming: false,
+  view: "home",
+  selectedWorkbook: null,
+  knowledgeLanguage: "chinese",
+  knowledgeStatus: null,
+  jobPollTimer: null,
 };
 
 const els = {
@@ -16,15 +23,73 @@ const els = {
   stream: document.querySelector("#messageStream"),
   empty: document.querySelector("#emptyState"),
   conversationList: document.querySelector("#conversationList"),
-  artifactStack: document.querySelector("#artifactStack"),
-  clearInspector: document.querySelector("#clearInspectorButton"),
   newChat: document.querySelector("#newChatButton"),
+  homeButton: document.querySelector("#homeButton"),
+  knowledgeButton: document.querySelector("#knowledgeButton"),
+  homeTopButton: document.querySelector("#homeTopButton"),
+  chatViewButton: document.querySelector("#chatViewButton"),
+  knowledgeTopButton: document.querySelector("#knowledgeTopButton"),
+  mainPanel: document.querySelector(".main-panel"),
+  homeView: document.querySelector("#homeView"),
+  workspace: document.querySelector(".workspace"),
+  knowledgeView: document.querySelector("#knowledgeView"),
+  topbarEyebrow: document.querySelector("#topbarEyebrow"),
+  topbarTitle: document.querySelector("#topbarTitle"),
   progress: [...document.querySelectorAll(".progress-step")],
   progressStatus: document.querySelector("#progressStatus"),
   modeButtons: [...document.querySelectorAll(".mode")],
   backendStatus: document.querySelector("#backendStatus"),
   statusDot: document.querySelector(".status-dot"),
   template: document.querySelector("#messageTemplate"),
+  refreshKnowledge: document.querySelector("#refreshKnowledgeButton"),
+  knowledgeSummary: document.querySelector("#knowledgeSummary"),
+  knowledgePath: document.querySelector("#knowledgePath"),
+  indexBadge: document.querySelector("#indexBadge"),
+  documentCount: document.querySelector("#documentCount"),
+  documentList: document.querySelector("#documentList"),
+  languageOptions: [...document.querySelectorAll(".language-option")],
+  uploadDropzone: document.querySelector("#uploadDropzone"),
+  workbookInput: document.querySelector("#workbookInput"),
+  selectedFile: document.querySelector("#selectedFile"),
+  selectedFileName: document.querySelector("#selectedFileName"),
+  selectedFileSize: document.querySelector("#selectedFileSize"),
+  removeSelectedFile: document.querySelector("#removeSelectedFile"),
+  replaceExisting: document.querySelector("#replaceExisting"),
+  uploadWorkbook: document.querySelector("#uploadWorkbookButton"),
+  ingestionJob: document.querySelector("#ingestionJob"),
+  jobTitle: document.querySelector("#jobTitle"),
+  jobStatus: document.querySelector("#jobStatus"),
+  jobMessage: document.querySelector("#jobMessage"),
+  jobMeta: document.querySelector("#jobMeta"),
+  homeAsk: document.querySelector("#homeAskButton"),
+  homeIngest: document.querySelector("#homeIngestButton"),
+  homeBrowseKnowledge: document.querySelector("#homeBrowseKnowledgeButton"),
+  quickAsk: document.querySelector("#quickAskButton"),
+  quickUpload: document.querySelector("#quickUploadButton"),
+  dashboardLibraryCount: document.querySelector("#dashboardLibraryCount"),
+  dashboardLibraryMeta: document.querySelector("#dashboardLibraryMeta"),
+  dashboardWorkbookCount: document.querySelector("#dashboardWorkbookCount"),
+  dashboardWorkbookMeta: document.querySelector("#dashboardWorkbookMeta"),
+  dashboardChunkCount: document.querySelector("#dashboardChunkCount"),
+  dashboardQueryCount: document.querySelector("#dashboardQueryCount"),
+  dashboardQueryMeta: document.querySelector("#dashboardQueryMeta"),
+  heroStatusText: document.querySelector("#heroStatusText"),
+  heroStatusDetail: document.querySelector("#heroStatusDetail"),
+  heroStatusDot: document.querySelector(".hero-status-dot"),
+  activityTotal: document.querySelector("#activityTotal"),
+  activityCaption: document.querySelector("#activityCaption"),
+  activityHeatmap: document.querySelector("#activityHeatmap"),
+  heatmapMonths: document.querySelector("#heatmapMonths"),
+  popularWorkbookList: document.querySelector("#popularWorkbookList"),
+  popularDataBadge: document.querySelector("#popularDataBadge"),
+  dashboardIndexHealth: document.querySelector("#dashboardIndexHealth"),
+  libraryTotalFiles: document.querySelector("#libraryTotalFiles"),
+  libraryComposition: document.querySelector("#libraryComposition"),
+  chineseLibraryCount: document.querySelector("#chineseLibraryCount"),
+  englishLibraryCount: document.querySelector("#englishLibraryCount"),
+  loginDemo: document.querySelector("#loginDemoButton"),
+  supportDemo: document.querySelector("#supportDemoButton"),
+  demoToast: document.querySelector("#demoToast"),
 };
 
 function makeId(prefix) {
@@ -33,10 +98,37 @@ function makeId(prefix) {
 
 function loadConversations() {
   try {
-    state.conversations = JSON.parse(localStorage.getItem("tabrec_conversations") || "[]");
+    const stored = JSON.parse(localStorage.getItem("tabrec_conversations") || "[]");
+    state.conversations = Array.isArray(stored)
+      ? stored.map(normalizeConversation).filter(Boolean)
+      : [];
   } catch {
     state.conversations = [];
   }
+}
+
+function normalizeConversation(conversation) {
+  if (!conversation || typeof conversation !== "object") return null;
+  let turns = Array.isArray(conversation.turns) ? conversation.turns : [];
+  if (!turns.length && conversation.question) {
+    turns = [
+      {
+        id: makeId("turn"),
+        question: conversation.question,
+        answer: conversation.answer || "",
+        artifacts: conversation.artifacts || [],
+        createdDate: conversation.createdDate || new Date().toISOString(),
+      },
+    ];
+  }
+  turns = turns.filter((turn) => turn?.question);
+  if (!turns.length) return null;
+  return {
+    ...conversation,
+    id: conversation.id || makeId("conv"),
+    title: conversation.title || turns[0].question,
+    turns,
+  };
 }
 
 function saveConversations() {
@@ -72,13 +164,18 @@ function renderConversationList() {
 function restoreConversation(id) {
   const conversation = state.conversations.find((item) => item.id === id);
   if (!conversation) return;
+  showView("chat");
   state.activeConversationId = id;
   els.empty.hidden = true;
   els.stream.innerHTML = "";
-  addMessage("user", conversation.question, "用户问题");
-  addMessage("assistant", conversation.answer, "TabRec Agent");
-  renderArtifacts(conversation.artifacts || []);
+  conversation.turns.forEach((turn) => {
+    addMessage("user", turn.question, "用户问题");
+    const content = addMessage("assistant", turn.answer, "TabRec Agent");
+    renderArtifacts(turn.artifacts || [], content);
+  });
+  resetProgress();
   renderConversationList();
+  els.stream.scrollTop = els.stream.scrollHeight;
 }
 
 function addMessage(role, content, label) {
@@ -132,32 +229,42 @@ function resetProgress() {
 }
 
 function clearArtifacts() {
-  els.artifactStack.innerHTML = `
-    <div class="hint-card">
-      <strong>等待一次提问</strong>
-      <p>右侧会展示召回表格、证据行、Agent 生成图表和引用位置。</p>
-    </div>
-  `;
   resetProgress();
 }
 
-function renderArtifacts(artifacts) {
-  els.artifactStack.innerHTML = "";
-  if (!artifacts.length) {
-    clearArtifacts();
-    return;
-  }
+function renderArtifacts(artifacts, contentNode) {
+  if (!contentNode) return;
+  const bubble = contentNode.closest(".bubble");
+  if (!bubble) return;
+  bubble.querySelector(".message-artifacts")?.remove();
+  if (!artifacts.length) return;
 
-  artifacts.forEach((artifact) => {
-    if (artifact.type === "performance") renderPerformance(artifact);
-    if (artifact.type === "retrieval") renderRetrievalCard(artifact);
-    if (artifact.type === "evidence_table") renderEvidenceTable(artifact);
-    if (artifact.type === "chart") renderChart(artifact);
-    if (artifact.type === "citations") renderCitations(artifact);
-  });
+  const target = document.createElement("div");
+  target.className = "message-artifacts";
+  bubble.appendChild(target);
+
+  const artifactOrder = {
+    chart: 0,
+    evidence_table: 1,
+    citations: 2,
+    retrieval: 3,
+    performance: 4,
+  };
+  [...artifacts]
+    .sort(
+      (left, right) =>
+        (artifactOrder[left.type] ?? 99) - (artifactOrder[right.type] ?? 99),
+    )
+    .forEach((artifact) => {
+    if (artifact.type === "performance") renderPerformance(artifact, target);
+    if (artifact.type === "retrieval") renderRetrievalCard(artifact, target);
+    if (artifact.type === "evidence_table") renderEvidenceTable(artifact, target);
+    if (artifact.type === "chart") renderChart(artifact, target);
+    if (artifact.type === "citations") renderCitations(artifact, target);
+    });
 }
 
-function renderPerformance(artifact) {
+function renderPerformance(artifact, target) {
   const card = document.createElement("section");
   card.className = "artifact-card performance-card";
   const maxPhaseMs = Math.max(
@@ -213,10 +320,10 @@ function renderPerformance(artifact) {
       )} token。召回 embedding 与 reranker 不计入 token。</p>
     </details>
   `;
-  els.artifactStack.appendChild(card);
+  target.appendChild(card);
 }
 
-function renderRetrievalCard(artifact) {
+function renderRetrievalCard(artifact, target) {
   const card = document.createElement("section");
   card.className = "artifact-card";
   card.innerHTML = `
@@ -228,10 +335,10 @@ function renderRetrievalCard(artifact) {
       <span class="citation">${escapeHtml(artifact.range)}</span>
     </div>
   `;
-  els.artifactStack.appendChild(card);
+  target.appendChild(card);
 }
 
-function renderEvidenceTable(artifact) {
+function renderEvidenceTable(artifact, target) {
   const card = document.createElement("section");
   card.className = "artifact-card";
   const headers = artifact.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("");
@@ -253,10 +360,10 @@ function renderEvidenceTable(artifact) {
       </table>
     </div>
   `;
-  els.artifactStack.appendChild(card);
+  target.appendChild(card);
 }
 
-function renderChart(artifact) {
+function renderChart(artifact, target) {
   const card = document.createElement("section");
   card.className = "artifact-card";
   if (artifact.html) {
@@ -274,10 +381,10 @@ function renderChart(artifact) {
       </div>
     `;
   }
-  els.artifactStack.appendChild(card);
+  target.appendChild(card);
 }
 
-function renderCitations(artifact) {
+function renderCitations(artifact, target) {
   const card = document.createElement("section");
   card.className = "artifact-card";
   card.innerHTML = `
@@ -286,7 +393,7 @@ function renderCitations(artifact) {
       ${artifact.items.map((item) => `<span class="citation">${escapeHtml(item)}</span>`).join("")}
     </div>
   `;
-  els.artifactStack.appendChild(card);
+  target.appendChild(card);
 }
 
 function createMockChartImage() {
@@ -342,27 +449,47 @@ function createMockChartImage() {
   return canvas.toDataURL("image/png");
 }
 
-async function sendQuestion(question) {
+async function sendQuestion(question, continuation = null, conversation = null) {
   if (STREAM_ENDPOINT) {
-    return sendQuestionViaSse(question);
+    return sendQuestionViaSse(question, continuation, conversation);
   }
   if (API_ENDPOINT) {
-    return sendQuestionViaApi(question);
+    return sendQuestionViaApi(question, continuation, conversation);
   }
   return sendQuestionWithMock(question);
 }
 
-async function* sendQuestionViaApi(question) {
+function questionRequestBody(question, continuation, conversation) {
+  if (continuation) {
+    return {
+      request_id: continuation.requestId,
+      selected_table_id: continuation.selectedTableId,
+    };
+  }
+  return {
+    question,
+    mode: state.mode,
+    conversation_id: conversation?.id || null,
+    history: conversation?.history || [],
+  };
+}
+
+async function* sendQuestionViaApi(question, continuation = null, conversation = null) {
   yield { type: "progress", index: 0 };
   const response = await fetch(API_ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, mode: state.mode }),
+    body: JSON.stringify(questionRequestBody(question, continuation, conversation)),
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.error) {
     throw new Error(data.error || `后端返回 ${response.status}`);
+  }
+  if (data.status === "awaiting_selection") {
+    yield { type: "clarification", ...data };
+    yield { type: "done", status: "awaiting_selection" };
+    return;
   }
 
   const answer = buildAnswerMarkdown(data);
@@ -382,11 +509,11 @@ async function* sendQuestionViaApi(question) {
   yield { type: "done" };
 }
 
-async function* sendQuestionViaSse(question) {
+async function* sendQuestionViaSse(question, continuation = null, conversation = null) {
   const response = await fetch(STREAM_ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, mode: state.mode }),
+    body: JSON.stringify(questionRequestBody(question, continuation, conversation)),
   });
 
   if (!response.ok) {
@@ -504,13 +631,6 @@ function buildAnswerMarkdown(data) {
 
 function buildArtifacts(data) {
   const artifacts = [];
-  const performance = performanceToArtifact(data.performance);
-  if (performance) artifacts.push(performance);
-  artifacts.push(...retrievalToArtifacts(data.retrieval));
-
-  const evidence = extractEvidenceTable(data);
-  if (evidence) artifacts.push(evidence);
-
   const visualizationHtml = data.result?.visualization_html;
   if (visualizationHtml) {
     artifacts.push({
@@ -521,10 +641,17 @@ function buildArtifacts(data) {
     });
   }
 
+  const evidence = extractEvidenceTable(data);
+  if (evidence) artifacts.push(evidence);
+
   const citations = buildCitations(data);
   if (citations.length) {
     artifacts.push({ type: "citations", items: citations });
   }
+
+  artifacts.push(...retrievalToArtifacts(data.retrieval));
+  const performance = performanceToArtifact(data.performance);
+  if (performance) artifacts.push(performance);
 
   return artifacts;
 }
@@ -729,29 +856,63 @@ async function handleQuestion(question) {
   clearArtifacts();
   addMessage("user", question, "用户问题");
 
-  const { content, cursor } = addStreamingMessage();
+  const streamMessage = addStreamingMessage();
+  const { content } = streamMessage;
+  let cursor = streamMessage.cursor;
   let answer = "";
   let artifacts = [];
+  let continuation = null;
+  const conversation = {
+    id: state.activeConversationId,
+    history: activeConversationHistory(),
+  };
 
   try {
-    const events = await sendQuestion(question);
-    for await (const event of events) {
-      if (event.type === "progress") {
-        setProgress(event.index, event.detail, event.elapsed_ms, event.node);
+    while (true) {
+      let clarification = null;
+      const events = await sendQuestion(question, continuation, conversation);
+      for await (const event of events) {
+        if (event.type === "progress") {
+          setProgress(event.index, event.detail, event.elapsed_ms, event.node);
+        }
+        if (event.type === "delta") {
+          answer += event.text;
+          content.innerHTML = renderMarkdown(answer);
+          content.appendChild(cursor);
+          els.stream.scrollTop = els.stream.scrollHeight;
+        }
+        if (event.type === "artifacts") {
+          artifacts = event.artifacts;
+          renderArtifacts(artifacts, content);
+        }
+        if (event.type === "clarification") {
+          clarification = event;
+          artifacts = retrievalToArtifacts(event.retrieval);
+          renderArtifacts(artifacts, content);
+        }
+        if (event.type === "done" && event.status !== "awaiting_selection") {
+          setProgress(4, "任务完成", event.elapsed_ms, "complete");
+        }
       }
-      if (event.type === "delta") {
-        answer += event.text;
-        content.innerHTML = renderMarkdown(answer);
-        content.appendChild(cursor);
-        els.stream.scrollTop = els.stream.scrollHeight;
-      }
-      if (event.type === "artifacts") {
-        artifacts = event.artifacts;
-        renderArtifacts(artifacts);
-      }
-      if (event.type === "done") {
-        setProgress(4, "任务完成", event.elapsed_ms, "complete");
-      }
+
+      if (!clarification) break;
+      cursor.remove();
+      const selection = await renderTableDisambiguation(content, clarification);
+      continuation = {
+        requestId: clarification.request_id,
+        selectedTableId: selection.tableId,
+      };
+      content.innerHTML = `
+        <div class="selection-confirmed">
+          <span>已选择</span>
+          <strong>${escapeHtml(selection.label)}</strong>
+          <small>从已暂停的位置继续，不会重新检索。</small>
+        </div>
+      `;
+      cursor = document.createElement("span");
+      cursor.className = "cursor";
+      content.appendChild(cursor);
+      setProgress(1, "已确认数据来源，正在继续理解与规划", null, "resume");
     }
   } catch (error) {
     answer = `接口暂不可用：${error.message}`;
@@ -761,26 +922,136 @@ async function handleQuestion(question) {
     state.isStreaming = false;
     els.submit.disabled = false;
     saveConversation(question, answer, artifacts);
+    els.input.focus();
   }
 }
 
+function renderTableDisambiguation(content, clarification) {
+  const candidates = Array.isArray(clarification.candidates)
+    ? clarification.candidates
+    : [];
+  content.innerHTML = "";
+
+  const panel = document.createElement("section");
+  panel.className = "table-disambiguation";
+  panel.innerHTML = `
+    <div class="table-choice-heading">
+      <span>${clarification.decision_source === "planner" ? "Agent 请求确认" : "需要你确认一下"}</span>
+      <h3>${escapeHtml(clarification.question || "这次问题应该使用哪张表？")}</h3>
+      <p>${escapeHtml(clarification.reason || "多个候选表格都可能影响答案。")}</p>
+    </div>
+    <div class="table-choice-list"></div>
+  `;
+  const list = panel.querySelector(".table-choice-list");
+
+  return new Promise((resolve) => {
+    const choose = (tableId, label) => {
+      panel.querySelectorAll("button").forEach((button) => {
+        button.disabled = true;
+      });
+      resolve({ tableId, label });
+    };
+
+    candidates.forEach((candidate, index) => {
+      const workbook = displayWorkbookName(candidate.workbook_id) || "未命名工作簿";
+      const sheet = candidate.sheet_name || "未命名 Sheet";
+      const columns = (candidate.columns || []).slice(0, 6).join(" · ");
+      const button = document.createElement("button");
+      button.className = "table-choice-option";
+      button.type = "button";
+      button.innerHTML = `
+        <span class="choice-rank">${index + 1}</span>
+        <span class="choice-copy">
+          <strong>${escapeHtml(workbook)}</strong>
+          <small>${escapeHtml(sheet)} · score ${formatScore(candidate.score)}</small>
+          <em>${escapeHtml(candidate.summary || candidate.title || "暂无摘要")}</em>
+          ${columns ? `<i>${escapeHtml(columns)}</i>` : ""}
+        </span>
+        <span class="choice-arrow">→</span>
+      `;
+      button.addEventListener("click", () => {
+        choose(candidate.table_id, `${workbook} / ${sheet}`);
+      });
+      list.appendChild(button);
+    });
+
+    if (clarification.allow_agent_continue !== false) {
+      const automatic = document.createElement("button");
+      automatic.className = "table-choice-auto";
+      automatic.type = "button";
+      automatic.innerHTML = `
+        <strong>我也不确定，让 Agent 继续判断</strong>
+        <small>可能需要逐表探索，耗时会更长。</small>
+      `;
+      automatic.addEventListener("click", () => {
+        choose("__agent_continue__", "让 Agent 继续判断");
+      });
+      list.appendChild(automatic);
+    }
+
+    content.appendChild(panel);
+    els.stream.scrollTop = els.stream.scrollHeight;
+  });
+}
+
 function saveConversation(question, answer, artifacts) {
-  const item = {
-    id: makeId("conv"),
-    title: question.length > 26 ? `${question.slice(0, 26)}...` : question,
+  const now = new Date();
+  const turn = {
+    id: makeId("turn"),
     question,
     answer,
     artifacts,
-    mode: state.mode,
-    createdAt: new Date().toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
+    createdDate: now.toISOString(),
   };
+  const existingIndex = state.conversations.findIndex(
+    (conversation) => conversation.id === state.activeConversationId,
+  );
+
+  let item;
+  if (existingIndex >= 0) {
+    item = {
+      ...state.conversations[existingIndex],
+      turns: [...state.conversations[existingIndex].turns, turn],
+      mode: state.mode,
+      createdAt: now.toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      updatedDate: now.toISOString(),
+    };
+    state.conversations.splice(existingIndex, 1);
+  } else {
+    item = {
+      id: makeId("conv"),
+      title: question.length > 26 ? `${question.slice(0, 26)}...` : question,
+      turns: [turn],
+      mode: state.mode,
+      createdAt: now.toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      createdDate: now.toISOString(),
+      updatedDate: now.toISOString(),
+    };
+  }
+
   state.activeConversationId = item.id;
   state.conversations = [item, ...state.conversations].slice(0, 12);
   saveConversations();
   renderConversationList();
+}
+
+function activeConversationHistory() {
+  const conversation = state.conversations.find(
+    (item) => item.id === state.activeConversationId,
+  );
+  if (!conversation) return [];
+  return conversation.turns
+    .flatMap((turn) => [
+      { role: "user", content: turn.question },
+      { role: "assistant", content: turn.answer },
+    ])
+    .slice(-8);
 }
 
 function autosizeInput() {
@@ -900,6 +1171,401 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
+function showView(view) {
+  state.view = view;
+  const home = view === "home";
+  const chat = view === "chat";
+  const knowledge = view === "knowledge";
+  els.homeView.hidden = !home;
+  els.mainPanel.classList.toggle("home-active", home);
+  els.workspace.hidden = !chat;
+  els.knowledgeView.hidden = !knowledge;
+  els.homeButton.classList.toggle("active", home);
+  els.knowledgeButton.classList.toggle("active", knowledge);
+  els.homeTopButton.classList.toggle("active", home);
+  els.chatViewButton.classList.toggle("active", chat);
+  els.knowledgeTopButton.classList.toggle("active", knowledge);
+  const headings = {
+    home: ["Workspace Overview", "组织 Excel 知识库工作台"],
+    chat: ["Table Retrieval + Agent Analysis", "面向企业 Excel 知识库的问答、计算与可视化"],
+    knowledge: ["Knowledge Base Ingestion", "Excel 知识库入库与索引状态"],
+  };
+  [els.topbarEyebrow.textContent, els.topbarTitle.textContent] = headings[view] || headings.home;
+  if (home) loadDashboard();
+  if (knowledge) loadKnowledgeStatus();
+}
+
+async function loadDashboard() {
+  renderDashboardActivity();
+  renderPopularWorkbooks();
+  try {
+    const response = await fetch(KNOWLEDGE_ENDPOINT, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "知识库状态读取失败");
+    state.knowledgeStatus = data;
+    renderDashboardKnowledge(data);
+  } catch (error) {
+    renderDashboardKnowledge({
+      available: false,
+      workbook_count: 126,
+      chunk_count: 1842,
+      documents: [],
+      demo: true,
+      error: error.message,
+    });
+  }
+}
+
+function renderDashboardKnowledge(data) {
+  const documents = Array.isArray(data.documents) ? data.documents : [];
+  const workbookCount = Number(data.workbook_count) || documents.length || 0;
+  const chunkCount = Number(data.chunk_count) || 0;
+  let chineseCount = documents.filter((item) => item.language !== "english").length;
+  let englishCount = documents.filter((item) => item.language === "english").length;
+
+  if (!documents.length && workbookCount) {
+    chineseCount = Math.round(workbookCount * 0.58);
+    englishCount = workbookCount - chineseCount;
+  }
+  const libraryCount = [chineseCount, englishCount].filter((count) => count > 0).length || 2;
+  const total = Math.max(chineseCount + englishCount, 1);
+  const chinesePercent = (chineseCount / total) * 100;
+
+  els.dashboardLibraryCount.textContent = formatInteger(libraryCount);
+  els.dashboardLibraryMeta.textContent = `${chineseCount ? "中文库" : ""}${
+    chineseCount && englishCount ? " · " : ""
+  }${englishCount ? "英文库" : ""}` || "中文库 · 英文库";
+  els.dashboardWorkbookCount.textContent = formatInteger(workbookCount);
+  els.dashboardWorkbookMeta.textContent = data.demo
+    ? "Demo 展示数据"
+    : `${formatInteger(data.indexed_workbook_count || workbookCount)} 个已索引`;
+  els.dashboardChunkCount.textContent = formatInteger(chunkCount);
+  els.libraryTotalFiles.textContent = formatInteger(workbookCount);
+  els.chineseLibraryCount.textContent = formatInteger(chineseCount);
+  els.englishLibraryCount.textContent = formatInteger(englishCount);
+  els.libraryComposition.innerHTML = `<span class="library-cn" style="width:${chinesePercent}%"></span><span class="library-en" style="width:${100 - chinesePercent}%"></span>`;
+
+  const ready = Boolean(data.available);
+  els.dashboardIndexHealth.textContent = ready ? "索引可用" : data.demo ? "Demo 模式" : "索引待检查";
+  els.dashboardIndexHealth.className = `index-health ${ready ? "ready" : ""}`;
+  els.heroStatusText.textContent = ready ? "知识库在线" : data.demo ? "Demo 数据已就绪" : "知识库待连接";
+  els.heroStatusDetail.textContent = ready
+    ? `${formatInteger(workbookCount)} 个工作簿 · ${formatInteger(chunkCount)} 个 Chunk`
+    : data.error || "可继续体验页面交互";
+  els.heroStatusDot.classList.toggle("online", ready || data.demo);
+}
+
+function renderDashboardActivity() {
+  const days = [];
+  const now = new Date();
+  now.setHours(12, 0, 0, 0);
+  const start = new Date(now);
+  const weekday = (now.getDay() + 6) % 7;
+  start.setDate(now.getDate() - weekday - 13 * 7);
+
+  for (let index = 0; index < 98; index += 1) {
+    const date = new Date(start);
+    date.setDate(start.getDate() + index);
+    const demoSignal = (index * 17 + index * index * 3 + 11) % 19;
+    const demoCount = demoSignal > 14 ? 4 : demoSignal > 10 ? 2 : demoSignal > 7 ? 1 : 0;
+    days.push({ date, count: date > now ? 0 : demoCount });
+  }
+
+  const realCount = state.conversations.length;
+  state.conversations.forEach((conversation, index) => {
+    const rawDate = conversation.createdDate ? new Date(conversation.createdDate) : new Date(now);
+    const key = localDateKey(rawDate);
+    const item = days.find((day) => localDateKey(day.date) === key);
+    if (item) item.count += 1 + (index === 0 ? 1 : 0);
+  });
+
+  const isDemo = realCount < 6;
+  if (!isDemo) {
+    days.forEach((day) => {
+      const hasConversation = state.conversations.some(
+        (conversation) =>
+          conversation.createdDate &&
+          localDateKey(new Date(conversation.createdDate)) === localDateKey(day.date),
+      );
+      if (!hasConversation) day.count = 0;
+    });
+  }
+
+  els.activityHeatmap.innerHTML = "";
+  days.forEach((item) => {
+    const cell = document.createElement("span");
+    const level = item.count === 0 ? 0 : item.count === 1 ? 1 : item.count <= 3 ? 2 : item.count <= 5 ? 3 : 4;
+    cell.className = `heat-cell level-${level}`;
+    cell.title = `${item.date.toLocaleDateString("zh-CN")} · ${item.count} 次提问${isDemo ? "（含演示）" : ""}`;
+    els.activityHeatmap.appendChild(cell);
+  });
+
+  els.heatmapMonths.innerHTML = "";
+  for (let week = 0; week < 14; week += 1) {
+    const labelDate = days[week * 7].date;
+    const label = document.createElement("span");
+    label.textContent = week === 0 || labelDate.getDate() <= 7 ? `${labelDate.getMonth() + 1}月` : "";
+    els.heatmapMonths.appendChild(label);
+  }
+
+  const displayedTotal = realCount || days.reduce((sum, item) => sum + item.count, 0);
+  els.activityTotal.textContent = formatInteger(displayedTotal);
+  els.activityCaption.textContent = isDemo
+    ? `演示活跃度 · 已叠加本机 ${realCount} 条真实对话`
+    : "最近 14 周的本机知识库使用记录";
+  els.dashboardQueryCount.textContent = formatInteger(realCount);
+  els.dashboardQueryMeta.textContent = realCount ? "本机保存的对话记录" : "发送问题后自动记录";
+}
+
+function renderPopularWorkbooks() {
+  const counts = new Map();
+  state.conversations.forEach((conversation) => {
+    const names = new Set(
+      conversation.turns
+        .flatMap((turn) => turn.artifacts || [])
+        .filter((artifact) => artifact.type === "retrieval" && artifact.workbook)
+        .map((artifact) => basename(artifact.workbook)),
+    );
+    names.forEach((name) => counts.set(name, (counts.get(name) || 0) + 1));
+  });
+  let items = [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((left, right) => right.count - left.count)
+    .slice(0, 4);
+  const isDemo = items.length < 2;
+  if (isDemo) {
+    items = [
+      { name: "年度经营分析表1.xlsx", count: 18 },
+      { name: "田径运动会积分表1.xlsx", count: 14 },
+      { name: "国内超高层建筑列表.xlsx", count: 11 },
+      { name: "钢材建筑容量汇总.xlsx", count: 7 },
+    ];
+  }
+  const maxCount = Math.max(...items.map((item) => item.count), 1);
+  els.popularWorkbookList.innerHTML = items
+    .map(
+      (item) => `<div class="popular-item">
+        <strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong>
+        <small>${formatInteger(item.count)} 次</small>
+        <div class="popular-track"><span data-width="${Math.max(12, (item.count / maxCount) * 100)}%"></span></div>
+      </div>`,
+    )
+    .join("");
+  els.popularDataBadge.textContent = isDemo ? "演示" : "本机记录";
+  els.popularDataBadge.className = `demo-badge ${isDemo ? "" : "real"}`;
+  requestAnimationFrame(() => {
+    els.popularWorkbookList.querySelectorAll("[data-width]").forEach((bar) => {
+      bar.style.width = bar.dataset.width;
+    });
+  });
+}
+
+function localDateKey(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+let demoToastTimer = null;
+
+function showDemoToast(message) {
+  if (!els.demoToast) return;
+  els.demoToast.textContent = message;
+  els.demoToast.classList.add("visible");
+  if (demoToastTimer) clearTimeout(demoToastTimer);
+  demoToastTimer = setTimeout(() => els.demoToast.classList.remove("visible"), 2200);
+}
+
+async function loadKnowledgeStatus() {
+  els.knowledgeSummary.textContent = "正在读取知识库状态";
+  try {
+    const response = await fetch(KNOWLEDGE_ENDPOINT, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "知识库状态读取失败");
+    state.knowledgeStatus = data;
+    renderKnowledgeStatus(data);
+    if (data.active_job) pollIngestionJob(data.active_job.job_id);
+  } catch (error) {
+    els.knowledgeSummary.textContent = error.message;
+    els.indexBadge.textContent = "不可用";
+    els.indexBadge.className = "index-badge";
+  }
+}
+
+function renderKnowledgeStatus(data) {
+  els.knowledgeSummary.textContent = `${data.workbook_count || 0} 个 Excel · ${
+    data.chunk_count || 0
+  } 个检索 Chunk`;
+  els.knowledgePath.textContent = data.root || "未配置 TABREC_MIMO_ROOT";
+  els.indexBadge.textContent = data.active_job
+    ? "正在重建"
+    : data.available
+      ? "索引可用"
+      : "索引缺失";
+  els.indexBadge.className = `index-badge ${
+    data.active_job ? "busy" : data.available ? "ready" : ""
+  }`;
+  els.documentCount.textContent = `${data.workbook_count || 0} 个`;
+  renderDocuments(data.documents || []);
+}
+
+function renderDocuments(documents) {
+  els.documentList.innerHTML = "";
+  if (!documents.length) {
+    els.documentList.innerHTML = '<div class="document-empty">暂无可显示的 Excel 文件</div>';
+    return;
+  }
+  documents.slice(0, 200).forEach((item) => {
+    const row = window.document.createElement("div");
+    row.className = "document-row";
+    row.innerHTML = `
+      <div>
+        <strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong>
+        <small>${item.language === "english" ? "英文库" : "中文库"} · ${formatFileSize(
+          item.size,
+        )}</small>
+      </div>
+      <span class="document-state ${item.indexed ? "ready" : "pending"}">
+        ${item.indexed ? "已索引" : "待索引"}
+      </span>
+    `;
+    els.documentList.appendChild(row);
+  });
+}
+
+function selectWorkbook(file) {
+  const maxBytes = Number(state.knowledgeStatus?.max_upload_mb || 30) * 1024 * 1024;
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith(".xlsx")) {
+    showIngestionError("当前仅支持 .xlsx 文件。");
+    return;
+  }
+  if (file.size > maxBytes) {
+    showIngestionError(`文件超过 ${state.knowledgeStatus?.max_upload_mb || 30} MB 限制。`);
+    return;
+  }
+  state.selectedWorkbook = file;
+  els.selectedFile.hidden = false;
+  els.selectedFileName.textContent = file.name;
+  els.selectedFileSize.textContent = formatFileSize(file.size);
+  els.uploadWorkbook.disabled = false;
+  els.ingestionJob.hidden = true;
+}
+
+function clearSelectedWorkbook() {
+  state.selectedWorkbook = null;
+  els.workbookInput.value = "";
+  els.selectedFile.hidden = true;
+  els.uploadWorkbook.disabled = true;
+}
+
+async function uploadSelectedWorkbook() {
+  const file = state.selectedWorkbook;
+  if (!file) return;
+  els.uploadWorkbook.disabled = true;
+  els.uploadWorkbook.textContent = "正在上传";
+  const params = new URLSearchParams({
+    filename: file.name,
+    language: state.knowledgeLanguage,
+    replace: String(els.replaceExisting.checked),
+  });
+  try {
+    const response = await fetch(`${KNOWLEDGE_UPLOAD_ENDPOINT}?${params}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      },
+      body: file,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "上传失败");
+    renderIngestionJob(data);
+    clearSelectedWorkbook();
+    pollIngestionJob(data.job_id);
+  } catch (error) {
+    showIngestionError(error.message);
+    els.uploadWorkbook.disabled = false;
+  } finally {
+    els.uploadWorkbook.textContent = "上传并开始入库";
+  }
+}
+
+function renderIngestionJob(job) {
+  els.ingestionJob.hidden = false;
+  els.ingestionJob.className = `ingestion-job ${job.status || ""}`;
+  els.jobTitle.textContent = job.filename || "知识库索引重建";
+  els.jobStatus.textContent = jobStatusLabel(job.status);
+  els.jobMessage.textContent = job.error
+    ? `${job.message}：${job.error}`
+    : job.message || "正在处理";
+  const metrics = job.result?.chunks
+    ? ` · 复用 ${job.result.reused_chunks || 0} · 新嵌入 ${job.result.embedded_chunks || 0}`
+    : "";
+  els.jobMeta.textContent = `任务 ${job.job_id} · ${stageLabel(job.stage)}${metrics}`;
+}
+
+function showIngestionError(message) {
+  renderIngestionJob({
+    job_id: "未创建",
+    status: "failed",
+    stage: "failed",
+    filename: state.selectedWorkbook?.name || "入库失败",
+    message,
+  });
+}
+
+function pollIngestionJob(jobId) {
+  if (!jobId) return;
+  if (state.jobPollTimer) clearTimeout(state.jobPollTimer);
+  const poll = async () => {
+    try {
+      const response = await fetch(`${KNOWLEDGE_ENDPOINT}/jobs/${encodeURIComponent(jobId)}`, {
+        cache: "no-store",
+      });
+      const job = await response.json();
+      if (!response.ok) throw new Error(job.error || "任务状态读取失败");
+      renderIngestionJob(job);
+      if (["queued", "running"].includes(job.status)) {
+        state.jobPollTimer = setTimeout(poll, 1500);
+      } else {
+        state.jobPollTimer = null;
+        await loadKnowledgeStatus();
+      }
+    } catch (error) {
+      showIngestionError(error.message);
+      state.jobPollTimer = null;
+    }
+  };
+  poll();
+}
+
+function jobStatusLabel(status) {
+  return {
+    queued: "等待中",
+    running: "运行中",
+    succeeded: "已完成",
+    failed: "失败",
+  }[status] || "未知";
+}
+
+function stageLabel(stage) {
+  return {
+    queued: "等待后台任务",
+    building_index: "构建检索索引",
+    activating_index: "切换新索引",
+    complete: "已生效",
+    failed: "已回滚",
+  }[stage] || stage || "等待";
+}
+
+function formatFileSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
 async function loadBackendStatus() {
   if (!HEALTH_ENDPOINT) return;
   try {
@@ -930,6 +1596,7 @@ els.input.addEventListener("keydown", (event) => {
 });
 
 els.newChat.addEventListener("click", () => {
+  showView("chat");
   state.activeConversationId = null;
   els.stream.innerHTML = "";
   els.stream.appendChild(els.empty);
@@ -939,13 +1606,50 @@ els.newChat.addEventListener("click", () => {
   els.input.focus();
 });
 
-els.clearInspector.addEventListener("click", clearArtifacts);
+els.homeButton.addEventListener("click", () => showView("home"));
+els.homeTopButton.addEventListener("click", () => showView("home"));
+els.chatViewButton.addEventListener("click", () => showView("chat"));
+els.knowledgeTopButton.addEventListener("click", () => showView("knowledge"));
+els.knowledgeButton.addEventListener("click", () => showView("knowledge"));
+els.homeAsk.addEventListener("click", () => els.newChat.click());
+els.quickAsk.addEventListener("click", () => els.newChat.click());
+els.homeIngest.addEventListener("click", () => showView("knowledge"));
+els.homeBrowseKnowledge.addEventListener("click", () => showView("knowledge"));
+els.quickUpload.addEventListener("click", () => showView("knowledge"));
+els.loginDemo.addEventListener("click", () => showDemoToast("Demo 暂未接入组织账号登录。"));
+els.supportDemo.addEventListener("click", () => showDemoToast("谢谢支持，结题以后请给小马加鸡腿。"));
+els.refreshKnowledge.addEventListener("click", loadKnowledgeStatus);
 
-els.modeButtons.forEach((button) => {
+els.languageOptions.forEach((button) => {
   button.addEventListener("click", () => {
-    state.mode = button.dataset.mode;
-    els.modeButtons.forEach((item) => item.classList.toggle("active", item === button));
+    state.knowledgeLanguage = button.dataset.language;
+    els.languageOptions.forEach((item) =>
+      item.classList.toggle("active", item === button),
+    );
   });
+});
+
+els.uploadDropzone.addEventListener("click", () => els.workbookInput.click());
+els.workbookInput.addEventListener("change", () => selectWorkbook(els.workbookInput.files[0]));
+els.removeSelectedFile.addEventListener("click", clearSelectedWorkbook);
+els.uploadWorkbook.addEventListener("click", uploadSelectedWorkbook);
+
+["dragenter", "dragover"].forEach((eventName) => {
+  els.uploadDropzone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    els.uploadDropzone.classList.add("dragging");
+  });
+});
+
+["dragleave", "drop"].forEach((eventName) => {
+  els.uploadDropzone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    els.uploadDropzone.classList.remove("dragging");
+  });
+});
+
+els.uploadDropzone.addEventListener("drop", (event) => {
+  selectWorkbook(event.dataTransfer.files[0]);
 });
 
 document.querySelectorAll("[data-prompt]").forEach((button) => {
@@ -960,3 +1664,4 @@ loadConversations();
 renderConversationList();
 clearArtifacts();
 loadBackendStatus();
+showView("home");

@@ -391,7 +391,10 @@ class MiMoRAGAdapter:
                 data_start,
             )
             if matrix_plan:
-                parser_issues = []
+                parser_issues = [
+                    *parser_issues,
+                    "orientation_inferred_by_rule",
+                ]
             rule_plan = {
                 "min_row": min_row,
                 "max_row": region_max_row,
@@ -760,7 +763,10 @@ def _infer_horizontal_matrix_structure(
 def _numbered_label_count(row: list[Any]) -> int:
     groups: dict[str, set[int]] = defaultdict(set)
     for value in row:
-        match = re.fullmatch(r"(.+?)(\d+)", str(value).strip())
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        match = re.fullmatch(r"([^\d]+?)(\d+)", text)
         if match:
             groups[match.group(1)].add(int(match.group(2)))
     return max((len(numbers) for numbers in groups.values()), default=0)

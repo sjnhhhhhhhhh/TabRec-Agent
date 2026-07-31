@@ -12,3 +12,6 @@ build/
 *.egg-info/
 benchmark/results/
 .tabrec_cache/
+.tabrec_uploads/
+.table_rag_index.staging-*/
+.table_rag_index.backup-*/

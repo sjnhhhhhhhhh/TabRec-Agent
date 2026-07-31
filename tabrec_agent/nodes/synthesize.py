@@ -225,7 +225,7 @@ def _llm_answer(state: AgentState, deterministic_answer: str) -> str:
 
     observation = _latest_execution_observation(state)
     payload = {
-        "question": state["input"].user_query,
+        "question": state["input"].contextual_query(),
         "query_spec": state["query_spec"].model_dump()
         if state.get("query_spec")
         else None,
@@ -314,6 +314,7 @@ def _latest_execution_observation(state: AgentState) -> Any | None:
     execution_tools = {
         "execute_table_plan",
         "run_calculation",
+        "run_pandas_sandbox",
         "generate_chart",
         "analyze_relationship",
         "build_summary_evidence",

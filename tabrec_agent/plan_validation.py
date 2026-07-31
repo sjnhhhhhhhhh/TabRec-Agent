@@ -4,6 +4,7 @@ import re
 from numbers import Number
 from typing import Any
 
+from tabrec_agent.pandas_sandbox import SandboxValidationError, validate_pandas_code
 from tabrec_agent.schemas import QuerySpec, TableIR
 
 
@@ -110,7 +111,23 @@ def assess_query_spec(
     )
 
     operation = spec.operation
-    if operation == "lookup":
+    uses_sandbox = spec.execution_strategy == "pandas_sandbox"
+    if uses_sandbox:
+        try:
+            validate_pandas_code(spec.pandas_code)
+        except SandboxValidationError as error:
+            sandbox_issue = str(error)
+            sandbox_valid = False
+        else:
+            sandbox_issue = ""
+            sandbox_valid = True
+        check(
+            "pandas_sandbox_code_valid",
+            sandbox_valid,
+            sandbox_issue or "Pandas 沙箱脚本无效。",
+            critical=True,
+        )
+    elif operation == "lookup":
         answer_columns = spec.answer_columns or [
             column for column in (spec.value_column or spec.metric,) if column
         ]
@@ -121,30 +138,53 @@ def assess_query_spec(
             "Lookup 计划没有指定用户真正询问的回答字段。",
             critical=True,
         )
-    elif operation == "calculate":
-        aggregation_ready = spec.aggregation != "none"
-        value_ready = spec.aggregation == "count" or bool(
-            (spec.value_column or spec.y_column or spec.metric) in primary_columns
-        )
-        check(
-            "calculation_aggregation_present",
-            aggregation_ready,
-            "计算计划没有指定聚合方式。",
-            critical=True,
-        )
-        check(
-            "calculation_value_column_present",
-            value_ready,
-            "计算计划没有指定有效数值字段。",
-            critical=True,
-        )
-        if spec.aggregation in {"growth", "difference", "ratio"}:
+        if spec.dataframe_steps:
+            dataframe_valid, dataframe_issue = _validate_dataframe_steps(
+                spec,
+                selected_tables,
+            )
             check(
-                "periods_present",
-                bool(spec.baseline_period and spec.target_period),
-                "跨期计算缺少基期或目标期。",
+                "lookup_dataframe_steps_valid",
+                dataframe_valid,
+                dataframe_issue,
                 critical=True,
             )
+    elif operation == "calculate":
+        if spec.dataframe_steps:
+            dataframe_valid, dataframe_issue = _validate_dataframe_steps(
+                spec,
+                selected_tables,
+            )
+            check(
+                "dataframe_steps_valid",
+                dataframe_valid,
+                dataframe_issue,
+                critical=True,
+            )
+        else:
+            aggregation_ready = spec.aggregation != "none"
+            value_ready = spec.aggregation == "count" or bool(
+                (spec.value_column or spec.y_column or spec.metric) in primary_columns
+            )
+            check(
+                "calculation_aggregation_present",
+                aggregation_ready,
+                "计算计划没有指定聚合方式。",
+                critical=True,
+            )
+            check(
+                "calculation_value_column_present",
+                value_ready,
+                "计算计划没有指定有效数值字段。",
+                critical=True,
+            )
+            if spec.aggregation in {"growth", "difference", "ratio"}:
+                check(
+                    "periods_present",
+                    bool(spec.baseline_period and spec.target_period),
+                    "跨期计算缺少基期或目标期。",
+                    critical=True,
+                )
     elif operation == "visualize":
         y_column = spec.y_column or spec.value_column
         check(
@@ -171,29 +211,48 @@ def assess_query_spec(
             critical=True,
         )
     elif operation == "compare":
-        value_column = spec.value_column or spec.y_column or spec.metric
-        comparison_shape_ready = len(valid_indices) >= 2 or bool(
-            spec.group_by or spec.x_column
-        )
-        check(
-            "comparison_shape_present",
-            comparison_shape_ready,
-            "比较计划既没有多张目标表，也没有分组维度。",
-            critical=True,
-        )
-        check(
-            "comparison_value_column_present",
-            bool(value_column and value_column in primary_columns),
-            "比较计划没有指定有效指标字段。",
-            critical=True,
-        )
-        if len(selected_tables) >= 2 and value_column:
+        if spec.dataframe_steps:
+            dataframe_valid, dataframe_issue = _validate_dataframe_steps(
+                spec,
+                selected_tables,
+            )
             check(
-                "comparison_column_exists_in_all_tables",
-                all(value_column in table.columns for table in selected_tables),
-                "比较指标并非存在于所有目标表中。",
+                "comparison_dataframe_steps_valid",
+                dataframe_valid,
+                dataframe_issue,
                 critical=True,
             )
+        else:
+            value_column = spec.value_column or spec.y_column or spec.metric
+            comparison_shape_ready = len(valid_indices) >= 2 or bool(
+                spec.group_by or spec.x_column
+            )
+            check(
+                "comparison_shape_present",
+                comparison_shape_ready,
+                "比较计划既没有多张目标表，也没有分组维度。",
+                critical=True,
+            )
+            check(
+                "comparison_value_column_present",
+                bool(value_column and value_column in primary_columns),
+                "比较计划没有指定有效指标字段。",
+                critical=True,
+            )
+            if len(selected_tables) >= 2 and value_column:
+                check(
+                    "comparison_column_exists_in_all_tables",
+                    all(value_column in table.columns for table in selected_tables),
+                    "比较指标并非存在于所有目标表中。",
+                    critical=True,
+                )
+            if spec.aggregation in {"growth", "difference", "ratio"}:
+                check(
+                    "comparison_periods_present",
+                    bool(spec.baseline_period and spec.target_period),
+                    "跨期比较缺少基期或目标期。",
+                    critical=True,
+                )
     elif operation == "summarize":
         check(
             "summary_focus_present",
@@ -201,6 +260,17 @@ def assess_query_spec(
             "总结计划没有说明总结重点。",
         )
     elif operation == "analyze":
+        if spec.dataframe_steps:
+            dataframe_valid, dataframe_issue = _validate_dataframe_steps(
+                spec,
+                selected_tables,
+            )
+            check(
+                "analysis_dataframe_steps_valid",
+                dataframe_valid,
+                dataframe_issue,
+                critical=True,
+            )
         check(
             "analysis_type_present",
             spec.analysis_type in {"relationship", "summary", "auto"},
@@ -235,7 +305,7 @@ def assess_query_spec(
     if temporal_year is not None:
         represented_values = [
             condition.get("value") for condition in spec.filter_conditions
-        ] + [spec.baseline_period, spec.target_period]
+        ] + [spec.baseline_period, spec.target_period, spec.pandas_code]
         check(
             "temporal_boundary_preserved",
             any(str(temporal_year) in str(value) for value in represented_values),
@@ -248,7 +318,7 @@ def assess_query_spec(
     ):
         check(
             "grouping_preserved",
-            bool(spec.group_by or spec.x_column),
+            bool(spec.group_by or spec.x_column or uses_sandbox),
             "问题要求按类别/逐项处理，但计划没有分组或横轴字段。",
             critical=True,
         )
@@ -271,6 +341,88 @@ def assess_query_spec(
             "validation_issues": issues,
         }
     )
+
+
+def _validate_dataframe_steps(
+    spec: QuerySpec,
+    selected_tables: list[TableIR],
+) -> tuple[bool, str]:
+    if not selected_tables:
+        return False, "DataFrame 计划没有可用的目标表。"
+
+    available = set(selected_tables[0].columns)
+    terminal_count = 0
+
+    def source_columns_exist(columns: list[str]) -> tuple[bool, str]:
+        missing = [column for column in columns if column not in available]
+        if missing:
+            return False, f"DataFrame 计划引用了不存在的字段：{missing}。"
+        base_sources = [
+            column for column in columns if column in selected_tables[0].columns
+        ]
+        for table in selected_tables[1:]:
+            absent = [column for column in base_sources if column not in table.columns]
+            if absent:
+                return False, f"字段 {absent} 并非存在于所有目标工作表中。"
+        return True, ""
+
+    for index, step in enumerate(spec.dataframe_steps):
+        if step.type == "derive":
+            source_columns = [step.left_column]
+            if step.right_column:
+                source_columns.append(step.right_column)
+            valid, issue = source_columns_exist(source_columns)
+            if not valid:
+                return False, f"DataFrame 第 {index + 1} 步：{issue}"
+            if step.operator not in {"is_null", "not_null"} and not (
+                step.right_column or step.value is not None
+            ):
+                return False, f"DataFrame 第 {index + 1} 步缺少右侧字段或常量。"
+            available.add(step.output_column)
+            continue
+
+        if step.type == "filter":
+            sources = [step.column]
+            if step.right_column:
+                sources.append(step.right_column)
+            valid, issue = source_columns_exist(sources)
+            if not valid:
+                return False, f"DataFrame 第 {index + 1} 步：{issue}"
+            if step.operator not in {"truthy", "falsy"} and not (
+                step.right_column or step.value is not None
+            ):
+                return False, f"DataFrame 第 {index + 1} 步缺少比较值。"
+            continue
+
+        if step.type == "rank":
+            valid, issue = source_columns_exist([step.by])
+            if not valid:
+                return False, f"DataFrame 第 {index + 1} 步：{issue}"
+            continue
+
+        terminal_count += 1
+        if index != len(spec.dataframe_steps) - 1:
+            return False, "DataFrame aggregate/select 必须是计划的最后一步。"
+        if step.type == "select":
+            valid, issue = source_columns_exist(step.columns)
+            if not valid:
+                return False, issue
+            continue
+
+        valid, issue = source_columns_exist(step.group_by)
+        if not valid:
+            return False, issue
+        for metric in step.metrics:
+            if metric.operator != "count" and not metric.column:
+                return False, f"指标 {metric.name} 缺少计算字段。"
+            if metric.column:
+                valid, issue = source_columns_exist([metric.column])
+                if not valid:
+                    return False, f"指标 {metric.name}：{issue}"
+
+    if terminal_count != 1:
+        return False, "DataFrame 计划必须且只能包含一个最终 aggregate/select 步骤。"
+    return True, "DataFrame 多步计划无效。"
 
 
 def _column_is_numeric(table: TableIR, column: str) -> bool:

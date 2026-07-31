@@ -104,6 +104,209 @@ def test_group_filter_sort_and_top_k_are_executed_by_pandas():
     assert result["compute_result"].success is True
 
 
+def test_dataframe_plan_calculates_accuracy_and_error_rate_over_all_rows():
+    table = _table(
+        "evaluation",
+        [
+            {"用例": "A", "预期结果": "通过", "实际结果": "通过"},
+            {"用例": "B", "预期结果": "失败", "实际结果": "失败"},
+            {"用例": "C", "预期结果": "通过", "实际结果": "失败"},
+            {"用例": "D", "预期结果": 1, "实际结果": "1.0"},
+        ],
+        ["用例", "预期结果", "实际结果"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "calculate",
+            "target_table_indices": [0],
+            "dataframe_steps": [
+                {
+                    "type": "derive",
+                    "output_column": "是否正确",
+                    "operator": "eq",
+                    "left_column": "预期结果",
+                    "right_column": "实际结果",
+                },
+                {
+                    "type": "derive",
+                    "output_column": "是否错误",
+                    "operator": "ne",
+                    "left_column": "预期结果",
+                    "right_column": "实际结果",
+                },
+                {
+                    "type": "aggregate",
+                    "metrics": [
+                        {"name": "总用例数", "operator": "count", "unit": "count"},
+                        {
+                            "name": "正确数",
+                            "operator": "sum",
+                            "column": "是否正确",
+                            "unit": "count",
+                        },
+                        {
+                            "name": "错误数",
+                            "operator": "sum",
+                            "column": "是否错误",
+                            "unit": "count",
+                        },
+                        {
+                            "name": "正确率",
+                            "operator": "mean",
+                            "column": "是否正确",
+                            "unit": "percent",
+                        },
+                        {
+                            "name": "错误率",
+                            "operator": "mean",
+                            "column": "是否错误",
+                            "unit": "percent",
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="统计全部测试用例的正确率和错误率"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="run_calculation",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 2,
+        }
+    )
+
+    observation = result["tool_observations"][-1]
+    metrics = observation.data["result_rows"][0]
+    assert metrics == {
+        "总用例数": 4,
+        "正确数": 3.0,
+        "错误数": 1.0,
+        "正确率": 0.75,
+        "错误率": 0.25,
+    }
+    assert observation.data["rows_used"] == 4
+    assert "正确率=75.00%" in result["compute_result"].value
+
+
+def test_dataframe_plan_supports_grouped_accuracy():
+    table = _table(
+        "evaluation",
+        [
+            {"任务类型": "Lookup", "预期": "A", "实际": "A"},
+            {"任务类型": "Lookup", "预期": "B", "实际": "C"},
+            {"任务类型": "Reasoning", "预期": "10", "实际": 10},
+            {"任务类型": "Reasoning", "预期": "20", "实际": 20.0},
+        ],
+        ["任务类型", "预期", "实际"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "calculate",
+            "dataframe_steps": [
+                {
+                    "type": "derive",
+                    "output_column": "is_correct",
+                    "operator": "eq",
+                    "left_column": "预期",
+                    "right_column": "实际",
+                },
+                {
+                    "type": "aggregate",
+                    "group_by": ["任务类型"],
+                    "metrics": [
+                        {"name": "样本数", "operator": "count", "unit": "count"},
+                        {
+                            "name": "正确率",
+                            "operator": "mean",
+                            "column": "is_correct",
+                            "unit": "percent",
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="按任务类型统计正确率"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(tool_name="run_calculation", rationale="test"),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"任务类型": "Lookup", "样本数": 2, "正确率": 0.5},
+        {"任务类型": "Reasoning", "样本数": 2, "正确率": 1.0},
+    ]
+
+
+def test_dataframe_plan_unions_compatible_sheets_before_aggregation():
+    january = _table(
+        "january",
+        [{"预期": "A", "实际": "A"}, {"预期": "B", "实际": "B"}],
+        ["预期", "实际"],
+    ).model_copy(update={"sheet_name": "1月"})
+    february = _table(
+        "february",
+        [{"预期": "C", "实际": "X"}, {"预期": "D", "实际": "D"}],
+        ["预期", "实际"],
+    ).model_copy(update={"sheet_name": "2月"})
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "calculate",
+            "target_table_indices": [0, 1],
+            "combine_mode": "union",
+            "dataframe_steps": [
+                {
+                    "type": "derive",
+                    "output_column": "is_correct",
+                    "operator": "eq",
+                    "left_column": "预期",
+                    "right_column": "实际",
+                },
+                {
+                    "type": "aggregate",
+                    "metrics": [
+                        {"name": "总数", "operator": "count", "unit": "count"},
+                        {
+                            "name": "正确率",
+                            "operator": "mean",
+                            "column": "is_correct",
+                            "unit": "percent",
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="统计所有月份的总体正确率"),
+            "retrieved_tables": [january, february],
+            "query_spec": spec,
+            "pending_action": ReActAction(tool_name="run_calculation", rationale="test"),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    observation = result["tool_observations"][-1]
+    assert observation.data["tables_used"] == 2
+    assert observation.data["result_rows"] == [{"总数": 4, "正确率": 0.75}]
+
+
 def test_cross_table_comparison_uses_the_same_metric_and_aggregation():
     left = _table("north", [{"销售额": 10}, {"销售额": 20}], ["销售额"])
     right = _table("south", [{"销售额": 15}, {"销售额": 25}], ["销售额"])
@@ -134,6 +337,361 @@ def test_cross_table_comparison_uses_the_same_metric_and_aggregation():
     rows = result["tool_observations"][-1].data["result_rows"]
     assert [row["table"] for row in rows] == ["south", "north"]
     assert [row["value"] for row in rows] == [40.0, 30.0]
+
+
+def test_compare_dataframe_plan_keeps_all_tied_extrema_rows():
+    table = _table(
+        "projects",
+        [
+            {"项目": "闸门", "工程量": 0.01},
+            {"项目": "运输构件", "工程量": "0.010"},
+            {"项目": "混凝土", "工程量": 8.5},
+        ],
+        ["项目", "工程量"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "dataframe_steps": [
+                {
+                    "type": "rank",
+                    "by": "工程量",
+                    "order": "asc",
+                    "limit": 1,
+                    "keep_ties": True,
+                    "normalize": "number",
+                },
+                {
+                    "type": "select",
+                    "columns": ["项目", "工程量"],
+                    "limit": 10,
+                },
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="哪个项目的工程量最小？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"项目": "闸门", "工程量": 0.01},
+        {"项目": "运输构件", "工程量": "0.010"},
+    ]
+
+
+def test_lookup_route_executes_dataframe_rank_plan_instead_of_ignoring_it():
+    table = _table(
+        "dates",
+        [
+            {"项目": "运输机器人", "预计结束日期": "2025-01-02"},
+            {"项目": "接待机器人", "预计结束日期": "2025-03-10"},
+        ],
+        ["项目", "预计结束日期"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "lookup",
+            "answer_columns": ["项目", "预计结束日期"],
+            "dataframe_steps": [
+                {
+                    "type": "rank",
+                    "by": "预计结束日期",
+                    "order": "desc",
+                    "limit": 1,
+                    "normalize": "date",
+                },
+                {"type": "select", "columns": ["项目", "预计结束日期"]},
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="哪个项目预计结束最晚？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"项目": "接待机器人", "预计结束日期": "2025-03-10"}
+    ]
+
+
+def test_compare_dataframe_plan_filters_named_candidates_then_ranks():
+    table = _table(
+        "products",
+        [
+            {"产品": "电脑", "市场价": 1548},
+            {"产品": "洗衣机", "市场价": 2005},
+            {"产品": "冰箱", "市场价": 9000},
+        ],
+        ["产品", "市场价"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "dataframe_steps": [
+                {
+                    "type": "filter",
+                    "column": "产品",
+                    "operator": "in",
+                    "value": ["电脑", "洗衣机"],
+                    "normalize": "text",
+                },
+                {
+                    "type": "rank",
+                    "by": "市场价",
+                    "order": "desc",
+                    "limit": 1,
+                    "keep_ties": True,
+                    "normalize": "number",
+                },
+                {"type": "select", "columns": ["产品", "市场价"]},
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="电脑和洗衣机哪个市场价更高？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"产品": "洗衣机", "市场价": 2005}
+    ]
+    assert len(result["tool_observations"][-1].data["evidence_rows"]) == 2
+
+
+def test_compare_dataframe_plan_filters_rows_by_two_column_comparison():
+    table = _table(
+        "payments",
+        [
+            {"项目": "Project 1", "确认付款": 90, "结算金额": 100},
+            {"项目": "Project 2", "确认付款": 120, "结算金额": 100},
+            {"项目": "Project 3", "确认付款": "80", "结算金额": 100},
+        ],
+        ["项目", "确认付款", "结算金额"],
+    )
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "dataframe_steps": [
+                {
+                    "type": "derive",
+                    "output_column": "付款低于结算",
+                    "operator": "lt",
+                    "left_column": "确认付款",
+                    "right_column": "结算金额",
+                    "normalize": "number",
+                },
+                {
+                    "type": "filter",
+                    "column": "付款低于结算",
+                    "operator": "truthy",
+                },
+                {
+                    "type": "select",
+                    "columns": ["项目", "确认付款", "结算金额"],
+                },
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="哪些项目确认付款低于结算金额？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert [
+        row["项目"] for row in result["tool_observations"][-1].data["result_rows"]
+    ] == ["Project 1", "Project 3"]
+
+
+def test_compare_dataframe_plan_supports_text_contains_and_lexical_order():
+    table = _table(
+        "contacts",
+        [
+            {"公司": "南京医药", "电话": "025-84552650", "规格": "L"},
+            {"公司": "上海医药", "电话": "021-63730908", "规格": "LL"},
+            {"公司": "其他公司", "电话": "010-12345678", "规格": "LLL"},
+        ],
+        ["公司", "电话", "规格"],
+    )
+    contains_spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "dataframe_steps": [
+                {
+                    "type": "filter",
+                    "column": "公司",
+                    "operator": "in",
+                    "value": ["南京医药", "上海医药"],
+                },
+                {
+                    "type": "filter",
+                    "column": "电话",
+                    "operator": "contains",
+                    "value": "021",
+                    "normalize": "text",
+                },
+                {"type": "select", "columns": ["公司", "电话"]},
+            ],
+        }
+    )
+    lexical_spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "dataframe_steps": [
+                {
+                    "type": "filter",
+                    "column": "规格",
+                    "operator": "gt",
+                    "value": "L",
+                    "normalize": "text",
+                },
+                {"type": "select", "columns": ["公司", "规格"]},
+            ],
+        }
+    )
+
+    def run(spec: QuerySpec) -> list[dict]:
+        result = execute_react_action(
+            {
+                "input": InputPayload(user_query="比较文本字段"),
+                "retrieved_tables": [table],
+                "query_spec": spec,
+                "pending_action": ReActAction(
+                    tool_name="execute_table_plan",
+                    rationale="test",
+                ),
+                "tool_observations": [],
+                "route_history": [],
+                "react_step": 1,
+            }
+        )
+        return result["tool_observations"][-1].data["result_rows"]
+
+    assert run(contains_spec) == [{"公司": "上海医药", "电话": "021-63730908"}]
+    assert [row["规格"] for row in run(lexical_spec)] == ["LL", "LLL"]
+
+
+def test_compare_dataframe_plan_ranks_mixed_dates_across_sheets():
+    first = _table(
+        "phase_a",
+        [{"项目": "A", "预计结束日期": datetime(2025, 1, 2)}],
+        ["项目", "预计结束日期"],
+    ).model_copy(update={"sheet_name": "一期"})
+    second = _table(
+        "phase_b",
+        [{"项目": "B", "预计结束日期": "2025年3月10日"}],
+        ["项目", "预计结束日期"],
+    ).model_copy(update={"sheet_name": "二期"})
+    spec = QuerySpec.model_validate(
+        {
+            "operation": "compare",
+            "target_table_indices": [0, 1],
+            "combine_mode": "union",
+            "dataframe_steps": [
+                {
+                    "type": "rank",
+                    "by": "预计结束日期",
+                    "order": "desc",
+                    "limit": 1,
+                    "normalize": "date",
+                },
+                {"type": "select", "columns": ["项目", "预计结束日期"]},
+            ],
+        }
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="所有工作表中哪个项目预计结束最晚？"),
+            "retrieved_tables": [first, second],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["tool_observations"][-1].data["result_rows"] == [
+        {"项目": "B", "预计结束日期": "2025年3月10日"}
+    ]
+
+
+def test_compare_legacy_period_difference_uses_calculation_executor():
+    table = _table(
+        "expenses",
+        [
+            {"日期": datetime(2022, 1, 1), "支出金额": 1100},
+            {"日期": datetime(2023, 1, 1), "支出金额": 1510.61},
+        ],
+        ["日期", "支出金额"],
+    )
+    spec = QuerySpec(
+        operation="compare",
+        x_column="日期",
+        value_column="支出金额",
+        aggregation="difference",
+        baseline_period="2022-01-01",
+        target_period="2023-01-01",
+    )
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="2023年比2022年支出增加多少？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(
+                tool_name="execute_table_plan",
+                rationale="test",
+            ),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["compute_result"].value == 410.61
 
 
 def test_grouped_growth_uses_each_groups_first_and_last_period():
@@ -345,6 +903,7 @@ def test_horizontal_project_matrix_is_transposed_into_entity_rows(tmp_path: Path
     )
 
     assert table.metadata["parser"] == "horizontal_matrix_header_v1"
+    assert "orientation_inferred_by_rule" in table.metadata["parser_issues"]
     assert table.columns == ["项目", "摘要", "编号", "合同类型", "合同总额"]
     assert table.rows[0] == {
         "项目": "项目1",
@@ -353,6 +912,41 @@ def test_horizontal_project_matrix_is_transposed_into_entity_rows(tmp_path: Path
         "合同类型": "软装合同",
         "合同总额": 100,
     }
+
+
+def test_numeric_month_matrix_is_not_misclassified_as_horizontal_entities():
+    workbook_path = (
+        Path(__file__).resolve().parents[1]
+        / "benchmark/data/chinese/spreadsheet/职场通用 (30).xlsx"
+    )
+    table = MiMoRAGAdapter(root=workbook_path.parent)._load_table_ir(
+        table_id="income_matrix",
+        workbook_path=str(workbook_path),
+        resolved_path=workbook_path,
+        sheet_name="Sheet30",
+        chunk={"row_start": 1, "row_end": 16, "kind": "row_chunk"},
+    )
+
+    assert table.metadata["parser"] != "horizontal_matrix_header_v1"
+    assert table.metadata["header_rows"] == [1]
+    assert table.metadata["data_start_row"] == 2
+    assert table.columns == [
+        "姓名/月份",
+        "1月",
+        "2月",
+        "3月",
+        "4月",
+        "5月",
+        "6月",
+        "7月",
+        "8月",
+        "9月",
+        "10月",
+        "11月",
+        "12月",
+    ]
+    assert table.rows[1]["姓名/月份"] == "稻壳2"
+    assert table.rows[1]["7月"] == 1592
 
 
 def test_lookup_extracts_entity_filter_and_returns_target_cell_only():
@@ -504,6 +1098,182 @@ def test_qwen_planner_accepts_null_optional_enum_fields(monkeypatch):
     assert spec.chart_type == "bar"
     assert spec.aggregation == "none"
     assert spec.limit == 20
+
+
+def test_qwen_planner_normalizes_dataframe_step_columns(monkeypatch):
+    table = _table(
+        "evaluation",
+        [{"任务类型": "Lookup", "预期结果": "A", "实际结果": "A"}],
+        ["任务类型", "预期结果", "实际结果"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "calculate",
+          "target_table_indices": [0],
+          "aggregation": "none",
+          "dataframe_steps": [
+            {
+              "type": "derive",
+              "output_column": "is_correct",
+              "operator": "eq",
+              "left_column": "预期 结果",
+              "right_column": "实际 结果",
+              "normalize": "auto"
+            },
+            {
+              "type": "aggregate",
+              "group_by": ["任务 类型"],
+              "metrics": [
+                {
+                  "name": "正确率",
+                  "operator": "mean",
+                  "column": "is_correct",
+                  "unit": "percent"
+                }
+              ]
+            }
+          ],
+          "confidence": 0.93
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "按任务类型统计正确率",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+    )
+
+    derive, aggregate = spec.dataframe_steps
+    assert derive.left_column == "预期结果"
+    assert derive.right_column == "实际结果"
+    assert aggregate.group_by == ["任务类型"]
+    assert spec.confidence == 0.93
+
+
+def test_qwen_planner_emits_extrema_compare_plan_with_entity_columns(monkeypatch):
+    table = _table(
+        "scores",
+        [{"姓名": "王五", "数学分数": 90}],
+        ["姓名", "数学分数"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "compare",
+          "target_table_indices": [0],
+          "dataframe_steps": [
+            {
+              "type": "rank",
+              "by": "数学 分数",
+              "order": "desc",
+              "limit": 1,
+              "keep_ties": true,
+              "normalize": "number"
+            },
+            {
+              "type": "select",
+              "columns": ["姓名", "数学 分数"],
+              "distinct": true,
+              "limit": 20
+            }
+          ],
+          "confidence": 0.95,
+          "reason": "保留数学最高分及并列考生"
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "在所有考生中，数学分数最高的是谁？",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="compare",
+    )
+
+    rank, select = spec.dataframe_steps
+    assert rank.by == "数学分数"
+    assert rank.keep_ties is True
+    assert select.columns == ["姓名", "数学分数"]
+    assert spec.confidence == 0.95
+
+
+def test_qwen_planner_completes_rank_only_plan_with_select(monkeypatch):
+    table = _table(
+        "scores",
+        [{"姓名": "王五", "数学分数": 90}],
+        ["姓名", "数学分数"],
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "lookup",
+          "answer_columns": ["姓名", "数学分数"],
+          "dataframe_steps": [
+            {
+              "type": "rank",
+              "by": "数学分数",
+              "order": "desc",
+              "limit": 1,
+              "keep_ties": true,
+              "normalize": "number"
+            }
+          ],
+          "confidence": 0.95
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "数学分数最高的是谁？",
+        [table],
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+        operation_hint="lookup",
+    )
+
+    assert [step.type for step in spec.dataframe_steps] == ["rank", "select"]
+    assert spec.dataframe_steps[-1].columns == ["姓名", "数学分数"]
+
+
+def test_qwen_planner_normalizes_source_candidate_indices_to_table_ids(monkeypatch):
+    tables = [
+        _table("edition_a", [{"项目": "A", "收入": 100}], ["项目", "收入"]),
+        _table("edition_b", [{"项目": "A", "收入": 130}], ["项目", "收入"]),
+    ]
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner._chat_completion",
+        lambda payload, api_key, config: """
+        {
+          "operation": "lookup",
+          "target_table_indices": [0, 1],
+          "source_action": "ask_user_select_table",
+          "source_question": "请选择数据版本。",
+          "source_candidate_table_ids": [0, 1],
+          "confidence": 0.82
+        }
+        """,
+    )
+
+    spec = plan_query(
+        "A项目收入是多少？",
+        tables,
+        [],
+        MainAgentConfig(planner_provider="dashscope"),
+    )
+
+    assert spec.source_action == "ask_user_select_table"
+    assert spec.source_candidate_table_ids == ["edition_a", "edition_b"]
 
 
 def test_exact_date_filter_matches_chinese_date_against_excel_datetime():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ast
 import os
 import re
 import time
@@ -10,10 +11,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from tabrec_agent.metrics import ensure_llm_call_budget, record_llm_call
+from tabrec_agent.planner_skill import load_planner_execution_strategy_skill
 from tabrec_agent.schemas import (
+    DataFrameSelectStep,
     MainAgentConfig,
     QuerySpec,
     ReActAction,
+    RetrievalHit,
     TableCard,
     TableIR,
     ToolObservation,
@@ -40,6 +44,7 @@ def plan_query(
     tables: list[TableIR],
     cards: list[TableCard],
     config: MainAgentConfig,
+    retrieval_hits: list[RetrievalHit] | None = None,
     operation_hint: str | None = None,
     observations: list[ToolObservation] | None = None,
     repair_feedback: str = "",
@@ -55,6 +60,7 @@ def plan_query(
         user_query,
         tables,
         cards,
+        retrieval_hits=retrieval_hits or [],
         operation_hint=operation_hint,
         observations=observations or [],
         repair_feedback=repair_feedback,
@@ -66,7 +72,8 @@ def plan_query(
                 "role": "system",
                 "content": (
                     "You are TabRec's precise JSON-only spreadsheet planner. "
-                    "Never calculate values yourself."
+                    "Never calculate values yourself. Write every human-facing "
+                    "question and reason in concise Chinese."
                 ),
             },
             {"role": "user", "content": prompt},
@@ -80,11 +87,24 @@ def plan_query(
         "filter_conditions",
         "target_table_ids",
         "target_table_indices",
+        "source_candidate_table_ids",
         "analysis_columns",
         "answer_columns",
+        "dataframe_steps",
     ):
         if raw_plan.get(field) is None:
             raw_plan[field] = []
+    if raw_plan.get("execution_strategy") == "pandas_sandbox" or str(
+        raw_plan.get("pandas_code") or ""
+    ).strip():
+        # The execution substrates are mutually exclusive. Models sometimes
+        # populate both branches despite the skill; discard the inactive branch
+        # before discriminated-union validation.
+        raw_plan["dataframe_steps"] = []
+    raw_plan["source_candidate_table_ids"] = _normalize_source_candidate_ids(
+        raw_plan.get("source_candidate_table_ids"),
+        tables,
+    )
     if raw_plan.get("limit") is None:
         raw_plan["limit"] = 20
     if raw_plan.get("confidence") is None:
@@ -97,8 +117,12 @@ def plan_query(
         "target_table_index": 0,
         "answer_instruction": "",
         "analysis_type": "auto",
+        "execution_strategy": "structured",
+        "pandas_code": "",
         "significance_level": 0.05,
         "reason": "",
+        "source_action": "use_table",
+        "source_question": "",
     }
     for field, default in nullable_defaults.items():
         if raw_plan.get(field) is None:
@@ -218,8 +242,11 @@ def _build_prompt(
     operation_hint: str | None,
     observations: list[ToolObservation],
     repair_feedback: str,
+    retrieval_hits: list[RetrievalHit] | None = None,
 ) -> str:
+    execution_strategy_skill = load_planner_execution_strategy_skill()
     cards_by_id = {card.table_id: card for card in cards}
+    hits_by_id = {hit.table_id: hit for hit in retrieval_hits or []}
     candidates = []
     for index, table in enumerate(tables[:8]):
         card = cards_by_id.get(table.table_id)
@@ -235,7 +262,19 @@ def _build_prompt(
                 "columns": table.columns,
                 "column_hints": _column_hints(table),
                 "preview_rows": _safe_preview_rows(table.rows, limit=3),
-                "retrieval_summary": card.summary[:600] if card else "",
+                "retrieval_score": (
+                    hits_by_id[table.table_id].score
+                    if table.table_id in hits_by_id
+                    else None
+                ),
+                "retrieval_reason": (
+                    hits_by_id[table.table_id].reason
+                    if table.table_id in hits_by_id
+                    else None
+                ),
+                "retrieval_summary": _compact_retrieval_summary(card.summary)
+                if card
+                else "",
             }
         )
 
@@ -243,6 +282,11 @@ def _build_prompt(
         "operation": "lookup | calculate | visualize | compare | summarize | analyze | clarify",
         "target_table_index": 0,
         "target_table_indices": [0],
+        "source_action": (
+            "use_table | explore_table | ask_user_select_table | clarify_query"
+        ),
+        "source_question": "",
+        "source_candidate_table_ids": [],
         "combine_mode": "single | union",
         "x_column": None,
         "y_column": None,
@@ -258,6 +302,58 @@ def _build_prompt(
             "sum | mean | median | count | max | min | growth | "
             "difference | ratio | none"
         ),
+        "dataframe_steps": [
+            {
+                "type": "derive",
+                "output_column": "new derived column name",
+                "operator": (
+                    "eq | ne | gt | gte | lt | lte | contains | add | subtract | "
+                    "multiply | divide | is_null | not_null"
+                ),
+                "left_column": "exact source column",
+                "right_column": "exact source column or null",
+                "value": "scalar alternative to right_column or null",
+                "normalize": "auto | text | number | date | exact",
+            },
+            {
+                "type": "filter",
+                "column": "source or derived column",
+                "operator": (
+                    "eq | ne | gt | gte | lt | lte | contains | in | truthy | falsy"
+                ),
+                "right_column": "exact source column or null",
+                "value": "scalar/list alternative to right_column or null",
+                "normalize": "auto | text | number | date | exact",
+            },
+            {
+                "type": "rank",
+                "by": "exact source or derived column",
+                "order": "asc | desc",
+                "limit": 1,
+                "keep_ties": True,
+                "normalize": "auto | text | number | date | exact",
+            },
+            {
+                "type": "aggregate",
+                "group_by": [],
+                "metrics": [
+                    {
+                        "name": "human-facing metric name",
+                        "operator": "count | sum | mean | min | max | nunique",
+                        "column": "source/derived column or null for row count",
+                        "unit": "number | count | ratio | percent",
+                    }
+                ],
+            },
+            {
+                "type": "select",
+                "columns": ["entity column", "comparison value column"],
+                "distinct": True,
+                "limit": 20,
+            },
+        ],
+        "execution_strategy": "structured | pandas_sandbox",
+        "pandas_code": "",
         "filter_conditions": [
             {
                 "column": "exact column name",
@@ -290,9 +386,13 @@ def _build_prompt(
             "column for backward compatibility."
         ),
         "calculate": (
-            "This is a calculation task. Set value_column, aggregation, grouping, "
-            "sorting and limit explicitly. Highest/lowest requests must identify "
-            "the corresponding row, not only return a scalar."
+            "This is a calculation task. For one ordinary aggregation, set "
+            "value_column, aggregation, grouping, sorting and limit explicitly. "
+            "After the execution strategy skill selects structured execution, "
+            "row-wise comparisons, derived columns, several related metrics, or "
+            "grouped accuracy/error rates can use dataframe_steps. Never invent a "
+            "step operator to force a task into that protocol. Highest/lowest "
+            "requests must identify the corresponding row, not only return a scalar."
         ),
         "visualize": (
             "This is a visualization task. Set chart_type, x_column, y_column, "
@@ -300,8 +400,14 @@ def _build_prompt(
             "directly match the user's requested dimensions and metric."
         ),
         "compare": (
-            "This is a comparison task. Identify comparable categories/tables and "
-            "apply the same metric and aggregation to every side."
+            "This is a comparison task. First follow the execution strategy skill. "
+            "If it selects structured execution, an extreme value can use optional "
+            "filter -> rank(keep_ties=true) -> select(entity and value); two named "
+            "candidates can use filter(operator=in) -> rank -> select; and a row-wise "
+            "column comparison can use derive -> filter -> select. Never invent a "
+            "step operator. For a numeric difference/growth/ratio between two "
+            "periods, use the legacy period fields only when they faithfully express "
+            "the required transformation."
         ),
         "summarize": (
             "This is a summary task. State the requested focus in answer_instruction "
@@ -332,6 +438,11 @@ Plan one read-only {operation} spreadsheet task for deterministic pandas tools.
 
 Task-specific rule:
 {task_rules[operation]}
+
+Execution strategy skill:
+<execution_strategy_skill>
+{execution_strategy_skill}
+</execution_strategy_skill>
 
 Rules:
 1. Return JSON only and follow the schema below.
@@ -371,6 +482,75 @@ Rules:
     Set operation=analyze, analysis_type=relationship and provide at least two
     exact analysis_columns. For table purpose or open interpretation, use
     operation=analyze and analysis_type=summary.
+15. Decide the data source semantically. Retrieval scores are ranking signals,
+    not probabilities and never decide by themselves.
+16. Use source_action=use_table when one candidate clearly matches the user's
+    entities, requested fields and task. Put the chosen table in
+    target_table_index/target_table_indices.
+17. Use source_action=explore_table only when the compact metadata is insufficient
+    but inspecting one likely candidate can resolve the uncertainty.
+18. Use source_action=ask_user_select_table only when two or more candidates remain
+    materially plausible, selecting the wrong source could change the answer, and
+    the user's wording does not distinguish them. Put only those table IDs in
+    source_candidate_table_ids and write one concise Chinese source_question.
+    source_candidate_table_ids must contain the candidates' string table_id values,
+    never numeric candidate indices.
+    A common case is near-duplicate workbooks for different years, editions,
+    departments or scenarios with overlapping schemas. If the query omits that
+    distinguishing scope, do not infer it from retrieval rank or silently choose
+    the newest-looking candidate: ask the user.
+19. Use source_action=clarify_query when the missing information is a business
+    constraint such as year, metric or scope, or when none of the candidates is
+    sufficiently relevant. Put the clarification in source_question and
+    answer_instruction. Do not offer irrelevant tables.
+20. If a previous user_table_selection observation exists, honor it, set
+    source_action=use_table, and target exactly the selected table. Never ask the
+    same source question again.
+21. If an inspect_table observation already contains the requested source's full
+    columns and sample rows, use that evidence now. After one source_decision
+    inspection, source_action must be use_table, ask_user_select_table or
+    clarify_query. Never request another source exploration.
+22. Do not ask merely because multiple tables exist. If one table uniquely contains
+    the requested entity and fields, use it. If the task explicitly requests a
+    comparison across periods or the candidates contain complementary rows needed
+    together, use combine_mode=union instead of asking which one to discard.
+23. Follow the execution strategy skill. Decide from the required semantic
+    transformation chain and the available substrate capabilities, not from
+    keywords, task length, row count, or a hard-coded complexity score.
+24. For pandas_sandbox, provide plain Python in pandas_code without Markdown
+    fences. pandas is preloaded as pd, numpy as np, selected DataFrames are in
+    tables["table_0"], tables["table_1"], ... and df aliases table_0. Imports,
+    file/network I/O, eval/query and workbook modification are forbidden. The
+    script must assign the final DataFrame/Series/scalar/list/dict to result and
+    should assign source rows to evidence. Keep source metadata columns
+    _source_table_id, 来源工作簿, 来源工作表 and 来源行 when possible.
+25. To calculate test accuracy when the table contains expected and actual result
+    columns, derive is_correct with operator=eq and normalize=auto, then aggregate:
+    row count, sum(is_correct), and mean(is_correct) with unit=percent. Derive
+    is_error with operator=ne when error count/rate is also requested.
+26. When the same calculation must cover compatible worksheets, include all of
+    them in target_table_indices and set combine_mode=union. Every source column
+    used by dataframe_steps must exist in every selected worksheet.
+27. Compare tasks must return the entity columns together with the compared value;
+    never return only a scalar when the user asks who/which/when. rank with
+    keep_ties=true preserves every tied winner at the cutoff.
+28. For highest/latest use rank order=desc; for lowest/earliest use asc. Set
+    normalize=number for quantities and percentages, date for dates, text for
+    lexical codes/specifications, and auto only when the type is genuinely clear.
+29. To compare two columns in each row, derive a boolean with the requested
+    operator, filter that derived column with operator=truthy, then select the
+    entity and both original value columns.
+30. For two named rows, represent the alternatives in one filter step using
+    operator=in and a value list. Do not emit two AND filters for the same entity
+    column.
+
+Source decision examples:
+- Query "A 项目的收入是多少？" with otherwise equivalent 2023 and 2024 editions:
+  ask_user_select_table, because the missing year changes the answer.
+- Query "比较 A 项目 2023 和 2024 年收入": use both tables with union.
+- Query "2024 年 A 项目的收入是多少？": use the uniquely matching 2024 table.
+- One candidate contains 项目/收入 and another unrelated candidate lacks 收入:
+  use the first table even when their retrieval scores are close.
 
 Schema:
 {json.dumps(schema, ensure_ascii=False, indent=2)}
@@ -387,6 +567,42 @@ Previous tool observations:
 Repair feedback from the output reviewer:
 {repair_feedback or "(none)"}
 """.strip()
+
+
+def _compact_retrieval_summary(summary: str, limit: int = 520) -> str:
+    if not summary:
+        return ""
+    lines = [line.strip() for line in summary.splitlines() if line.strip()]
+    preferred = [
+        line
+        for line in lines
+        if line.startswith(
+            (
+                "Workbook:",
+                "Sheet:",
+                "Table title",
+                "Column schema:",
+                "Row ",
+            )
+        )
+    ]
+    text = "\n".join(preferred[:7] or lines[:7])
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _normalize_source_candidate_ids(
+    values: Any,
+    tables: list[TableIR],
+) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    normalized: list[str] = []
+    for value in values:
+        if isinstance(value, int) and 0 <= value < len(tables):
+            normalized.append(tables[value].table_id)
+        elif isinstance(value, str) and value:
+            normalized.append(value)
+    return list(dict.fromkeys(normalized))
 
 
 def _column_hints(table: TableIR) -> list[dict[str, Any]]:
@@ -449,7 +665,8 @@ Allowed actions:
 - profile_table: profile all rows and requested columns; args={{"table_index": 0, "columns": []}}
 - analyze_relationship: run a type-aware statistical analysis; args={{"table_index": 0, "columns": ["A", "B"]}}
 - build_summary_evidence: build complete summary evidence; args={{"table_index": 0}}
-- execute_table_plan, run_calculation, generate_chart: execute the current valid plan
+- execute_table_plan, run_calculation, generate_chart: execute the current valid structured plan
+- run_pandas_sandbox: execute the current validated pandas_code for a complex plan
 - ask_clarification: only after reasonable exploration cannot resolve ambiguity
 
 Return JSON only:
@@ -488,6 +705,7 @@ Output-review feedback:
         "replan",
         "execute_table_plan",
         "run_calculation",
+        "run_pandas_sandbox",
         "generate_chart",
         "profile_table",
         "analyze_relationship",
@@ -540,11 +758,21 @@ def _normalize_plan(
         if isinstance(index, int) and 0 <= index < len(tables)
     ]
     plan.target_table_indices = list(dict.fromkeys(indices)) or [plan.target_table_index]
-    if plan.operation == "lookup" and len(plan.target_table_indices) > 1:
+    if (
+        plan.operation == "lookup" or plan.dataframe_steps
+    ) and len(plan.target_table_indices) > 1:
         plan.combine_mode = "union"
     elif len(plan.target_table_indices) == 1:
         plan.combine_mode = "single"
     table = tables[plan.target_table_index]
+
+    plan.pandas_code = _strip_preloaded_imports(
+        _strip_code_fences(plan.pandas_code)
+    ).strip()
+    if plan.pandas_code:
+        plan.execution_strategy = "pandas_sandbox"
+    elif plan.execution_strategy == "pandas_sandbox":
+        plan.execution_strategy = "structured"
 
     for field in (
         "metric",
@@ -580,6 +808,26 @@ def _normalize_plan(
         )
     )
 
+    plan.dataframe_steps = _normalize_dataframe_steps(
+        plan.dataframe_steps,
+        table.columns,
+    )
+    if plan.dataframe_steps and plan.dataframe_steps[-1].type not in {
+        "aggregate",
+        "select",
+    }:
+        terminal_columns = plan.answer_columns or [
+            column for column in (plan.value_column, plan.metric) if column
+        ]
+        terminal_columns = list(dict.fromkeys(terminal_columns))
+        if terminal_columns:
+            plan.dataframe_steps.append(
+                DataFrameSelectStep(
+                    columns=terminal_columns,
+                    limit=plan.limit,
+                )
+            )
+
     conditions = []
     for condition in plan.filter_conditions:
         column = _match_column(condition.get("column"), table.columns)
@@ -590,6 +838,14 @@ def _normalize_plan(
     plan.target_table_ids = [
         tables[index].table_id for index in plan.target_table_indices
     ]
+    available_ids = {table.table_id for table in tables}
+    plan.source_candidate_table_ids = list(
+        dict.fromkeys(
+            table_id
+            for table_id in plan.source_candidate_table_ids
+            if table_id in available_ids
+        )
+    )
     if plan.operation == "visualize":
         plan.output_format = "chart"
     elif plan.operation == "calculate":
@@ -598,6 +854,144 @@ def _normalize_plan(
         plan.output_format = "analysis"
     plan.limit = min(max(plan.limit, 1), 100)
     return plan
+
+
+def _strip_code_fences(value: str) -> str:
+    text = str(value or "").strip()
+    match = re.fullmatch(r"```(?:python)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    return match.group(1).strip() if match else text
+
+
+def _strip_preloaded_imports(value: str) -> str:
+    """Remove only redundant imports for modules preloaded by the sandbox."""
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        tree = ast.parse(text, mode="exec")
+    except SyntaxError:
+        return text
+    filtered = []
+    for node in tree.body:
+        if not isinstance(node, ast.Import):
+            filtered.append(node)
+            continue
+        retained = [
+            alias
+            for alias in node.names
+            if not (
+                (alias.name == "pandas" and alias.asname == "pd")
+                or (alias.name == "numpy" and alias.asname == "np")
+            )
+        ]
+        if retained:
+            node.names = retained
+            filtered.append(node)
+    tree.body = filtered
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
+def _normalize_dataframe_steps(steps: list[Any], columns: list[str]) -> list[Any]:
+    available = set(columns)
+    normalized_steps = []
+    for step in steps:
+        if step.type == "derive":
+            left = _match_step_column(step.left_column, columns, available)
+            right = _match_step_column(step.right_column, columns, available)
+            updated = step.model_copy(
+                update={
+                    "left_column": left or step.left_column,
+                    "right_column": right or step.right_column,
+                }
+            )
+            normalized_steps.append(updated)
+            available.add(updated.output_column)
+            continue
+
+        if step.type == "filter":
+            normalized_steps.append(
+                step.model_copy(
+                    update={
+                        "column": (
+                            _match_step_column(step.column, columns, available)
+                            or step.column
+                        ),
+                        "right_column": (
+                            _match_step_column(
+                                step.right_column,
+                                columns,
+                                available,
+                            )
+                            or step.right_column
+                        ),
+                    }
+                )
+            )
+            continue
+
+        if step.type == "rank":
+            normalized_steps.append(
+                step.model_copy(
+                    update={
+                        "by": _match_step_column(step.by, columns, available) or step.by
+                    }
+                )
+            )
+            continue
+
+        if step.type == "select":
+            normalized_steps.append(
+                step.model_copy(
+                    update={
+                        "columns": [
+                            _match_step_column(column, columns, available) or column
+                            for column in step.columns
+                        ]
+                    }
+                )
+            )
+            continue
+
+        normalized_steps.append(
+            step.model_copy(
+                update={
+                    "group_by": [
+                        _match_step_column(column, columns, available) or column
+                        for column in step.group_by
+                    ],
+                    "metrics": [
+                        metric.model_copy(
+                            update={
+                                "column": (
+                                    _match_step_column(
+                                        metric.column,
+                                        columns,
+                                        available,
+                                    )
+                                    or metric.column
+                                )
+                            }
+                        )
+                        for metric in step.metrics
+                    ],
+                }
+            )
+        )
+    return normalized_steps
+
+
+def _match_step_column(
+    candidate: str | None,
+    source_columns: list[str],
+    available: set[str],
+) -> str | None:
+    if not candidate:
+        return None
+    if candidate in available:
+        return candidate
+    return _match_column(candidate, source_columns)
 
 
 def _query_requests_single_or_top_k(query: str) -> bool:

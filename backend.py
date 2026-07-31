@@ -6,22 +6,51 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import BaseModel
 
 from tabrec_agent.runtime import execute_agent as _execute_agent
-from tabrec_agent.schemas import InputPayload
+from tabrec_agent.schemas import ConversationMessage, InputPayload
+from tabrec_agent.integrations.qwen_planner import _load_env_files
+from tabrec_agent.knowledge_base import (
+    KnowledgeBaseConflict,
+    KnowledgeBaseError,
+    KnowledgeBaseService,
+    RAG_INDEX_SWAP_LOCK,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR / "frontend"
+_load_env_files()
+KNOWLEDGE_BASE = KnowledgeBaseService()
+
+
+def _conversation_history(value: Any) -> list[ConversationMessage]:
+    if not isinstance(value, list):
+        return []
+
+    messages: list[ConversationMessage] = []
+    for item in value[-8:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        if role == "assistant":
+            content = content.split("\n---\n", 1)[0].strip()
+        messages.append(ConversationMessage(role=role, content=content[:1600]))
+    return messages
 
 
 class TabRecHandler(BaseHTTPRequestHandler):
     server_version = "TabRecAgent/0.1"
 
     def do_GET(self) -> None:
-        if self.path == "/api/health":
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        if path == "/api/health":
             try:
                 from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
                 from tabrec_agent.integrations.qwen_planner import planner_available
@@ -43,28 +72,87 @@ class TabRecHandler(BaseHTTPRequestHandler):
                     "backend_version": "tabrec_v2",
                     "rag_root": str(MiMoRAGAdapter().root) if rag_available else "",
                     "rag_mode": os.environ.get("TABREC_RAG_MODE", "hybrid"),
+                    "ingestion": "available" if KNOWLEDGE_BASE.root.exists() else "missing_root",
                 }
             )
             return
 
-        path = "/" if self.path == "/" else unquote(self.path.split("?", 1)[0])
-        self._serve_static(path)
+        if path == "/api/knowledge":
+            self._send_json(KNOWLEDGE_BASE.status())
+            return
+
+        if path.startswith("/api/knowledge/jobs/"):
+            job_id = path.rsplit("/", 1)[-1]
+            job = KNOWLEDGE_BASE.job(job_id)
+            if job is None:
+                self._send_json({"error": "job not found"}, status=404)
+            else:
+                self._send_json(job)
+            return
+
+        static_path = "/" if path == "/" else unquote(path)
+        self._serve_static(static_path)
 
     def do_POST(self) -> None:
         self._stream_started = False
-        if self.path not in {"/api/ask", "/api/ask/stream"}:
+        parsed = urlsplit(self.path)
+        path = parsed.path
+
+        if path == "/api/knowledge/upload":
+            self._upload_workbook(parse_qs(parsed.query))
+            return
+        if path == "/api/knowledge/reindex":
+            try:
+                self._send_json(KNOWLEDGE_BASE.submit_reindex(), status=202)
+            except KnowledgeBaseConflict as error:
+                self._send_json({"error": str(error)}, status=409)
+            except KnowledgeBaseError as error:
+                self._send_json({"error": str(error)}, status=400)
+            return
+
+        if path not in {"/api/ask", "/api/ask/stream"}:
             self._send_json({"error": "not found"}, status=404)
             return
 
         try:
-            input_payload = self._input_payload()
-            if self.path == "/api/ask/stream":
-                self._stream_answer(input_payload)
+            request_payload = self._read_json()
+            resume_id = str(request_payload.get("request_id") or "").strip()
+            selected_table_id = str(
+                request_payload.get("selected_table_id") or ""
+            ).strip()
+            if resume_id:
+                if not selected_table_id:
+                    raise ValueError("selected_table_id is required when resuming")
+                input_payload = None
             else:
-                state, performance = _execute_agent(input_payload)
-                self._send_json(_state_to_response(state, performance))
+                input_payload = self._input_payload(request_payload)
+            if path == "/api/ask/stream":
+                self._stream_answer(
+                    input_payload,
+                    thread_id=resume_id or None,
+                    resume_value=(
+                        {"selected_table_id": selected_table_id}
+                        if resume_id
+                        else None
+                    ),
+                )
+            else:
+                with RAG_INDEX_SWAP_LOCK:
+                    state, performance = _execute_agent(
+                        input_payload,
+                        thread_id=resume_id or None,
+                        resume_value=(
+                            {"selected_table_id": selected_table_id}
+                            if resume_id
+                            else None
+                        ),
+                    )
+                if state.get("pending_disambiguation"):
+                    self._send_json(_disambiguation_response(state, performance))
+                else:
+                    self._send_json(_state_to_response(state, performance))
         except Exception as error:  # noqa: BLE001
-            if self.path == "/api/ask/stream" and self._stream_started:
+            if path == "/api/ask/stream" and self._stream_started:
                 self._send_stream_event({"type": "error", "message": str(error)})
                 self.close_connection = True
             else:
@@ -78,18 +166,53 @@ class TabRecHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8") if length else "{}"
         return json.loads(raw or "{}")
 
-    def _input_payload(self) -> InputPayload:
-        payload = self._read_json()
+    def _upload_workbook(self, query: dict[str, list[str]]) -> None:
+        try:
+            filename = (query.get("filename") or [""])[0]
+            language = (query.get("language") or ["chinese"])[0]
+            replace = (query.get("replace") or ["false"])[0].lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > KNOWLEDGE_BASE.max_upload_bytes:
+                raise KnowledgeBaseError(
+                    f"文件超过 {round(KNOWLEDGE_BASE.max_upload_bytes / 1024 / 1024)} MB 限制。"
+                )
+            content = self.rfile.read(length) if length else b""
+            job = KNOWLEDGE_BASE.submit_upload(
+                filename,
+                content,
+                language=language,
+                replace=replace,
+            )
+            self._send_json(job, status=202)
+        except KnowledgeBaseConflict as error:
+            self._send_json({"error": str(error)}, status=409)
+        except (KnowledgeBaseError, ValueError) as error:
+            self._send_json({"error": str(error)}, status=400)
+
+    def _input_payload(self, payload: dict[str, Any]) -> InputPayload:
         question = (payload.get("question") or payload.get("user_query") or "").strip()
         if not question:
             raise ValueError("question is required")
+        history = _conversation_history(payload.get("history"))
         return InputPayload(
             user_query=question,
             top_k=int(payload.get("top_k") or 3),
             index_name=payload.get("index_name") or "mimo_rag_index",
+            conversation_id=str(payload.get("conversation_id") or "").strip() or None,
+            conversation_history=history,
         )
 
-    def _stream_answer(self, payload: InputPayload) -> None:
+    def _stream_answer(
+        self,
+        payload: InputPayload | None,
+        *,
+        thread_id: str | None = None,
+        resume_value: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -98,15 +221,26 @@ class TabRecHandler(BaseHTTPRequestHandler):
         self._stream_started = True
         self.close_connection = True
 
-        self._send_stream_event(
-            {
-                "type": "progress",
-                "index": 0,
-                "node": "retrieve_tables",
-                "detail": "正在检索 Excel 知识库中的候选表格",
-                "elapsed_ms": 0,
-            }
-        )
+        if resume_value is None:
+            self._send_stream_event(
+                {
+                    "type": "progress",
+                    "index": 0,
+                    "node": "retrieve_tables",
+                    "detail": "正在检索 Excel 知识库中的候选表格",
+                    "elapsed_ms": 0,
+                }
+            )
+        else:
+            self._send_stream_event(
+                {
+                    "type": "progress",
+                    "index": 2,
+                    "node": "user_table_selection",
+                    "detail": "已收到数据源选择，正在携带这条 Observation 重新规划",
+                    "elapsed_ms": 0,
+                }
+            )
 
         def emit_progress(
             node_name: str,
@@ -123,8 +257,44 @@ class TabRecHandler(BaseHTTPRequestHandler):
             if event is not None:
                 self._send_stream_event(event)
 
-        live_state, performance = _execute_agent(payload, emit_progress)
+        with RAG_INDEX_SWAP_LOCK:
+            live_state, performance = _execute_agent(
+                payload,
+                emit_progress,
+                thread_id=thread_id,
+                resume_value=resume_value,
+            )
         elapsed_ms = performance["total_elapsed_ms"]
+        if live_state.get("pending_disambiguation"):
+            pending = _disambiguation_response(live_state, performance)
+            self._send_stream_event(
+                {
+                    "type": "progress",
+                    "index": 2,
+                    "node": pending.get("kind", "table_selection"),
+                    "detail": (
+                        "Planner 判断多个数据源都可能影响答案，等待你确认"
+                        if pending.get("decision_source") == "planner"
+                        else "候选表格相关性接近，等待你确认数据来源"
+                    ),
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+            self._send_stream_event(
+                {
+                    "type": "clarification",
+                    **pending,
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+            self._send_stream_event(
+                {
+                    "type": "done",
+                    "status": "awaiting_selection",
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+            return
         response = _state_to_response(live_state, performance)
         self._send_stream_event(
             {
@@ -176,6 +346,12 @@ class TabRecHandler(BaseHTTPRequestHandler):
             content_type = "text/css; charset=utf-8"
         elif target.suffix == ".js":
             content_type = "application/javascript; charset=utf-8"
+        elif target.suffix == ".png":
+            content_type = "image/png"
+        elif target.suffix in {".jpg", ".jpeg"}:
+            content_type = "image/jpeg"
+        elif target.suffix == ".webp":
+            content_type = "image/webp"
 
         body = target.read_bytes()
         self.send_response(200)
@@ -199,6 +375,15 @@ def _node_progress_event(
         table_count = len(update.get("retrieved_tables") or [])
         index = 1
         detail = f"已召回 {hit_count} 个结果、解析 {table_count} 张候选表，正在理解问题"
+    elif node_name == "resolve_retrieval_ambiguity":
+        resolution = update.get("retrieval_disambiguation")
+        selected = getattr(resolution, "selected_table_id", None)
+        index = 1
+        detail = (
+            "已按你的选择锁定候选表，正在理解问题"
+            if selected
+            else "召回结果不存在明显歧义，正在理解问题"
+        )
     elif node_name == "route_intent":
         route = update.get("task_route")
         operation = getattr(route, "operation", "unknown")
@@ -280,6 +465,26 @@ def _compact_progress_text(value: Any, limit: int = 88) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _disambiguation_response(
+    state: dict[str, Any],
+    performance: dict[str, Any],
+) -> dict[str, Any]:
+    pending = dict(state.get("pending_disambiguation") or {})
+    return {
+        "status": "awaiting_selection",
+        "request_id": performance.get("thread_id", ""),
+        "kind": pending.get("kind", "table_selection"),
+        "decision_source": pending.get("decision_source", "score"),
+        "question": pending.get("question") or state["input"].user_query,
+        "reason": pending.get("reason", "候选表格相关性接近，请确认数据来源。"),
+        "score_ratio": pending.get("score_ratio"),
+        "candidates": pending.get("candidates") or [],
+        "allow_agent_continue": pending.get("allow_agent_continue", True),
+        "retrieval": _retrieval_payload(state),
+        "performance": performance,
+    }
+
+
 def _state_to_response(
     state: dict[str, Any],
     performance: dict[str, Any] | None = None,
@@ -359,7 +564,11 @@ def _result_details(state: dict[str, Any]) -> dict[str, Any]:
     result = state.get("compute_result")
     observations = state.get("tool_observations") or []
     calculation = next(
-        (item.data for item in reversed(observations) if item.tool_name == "run_calculation"),
+        (
+            item.data
+            for item in reversed(observations)
+            if item.tool_name in {"run_calculation", "run_pandas_sandbox"}
+        ),
         {},
     )
     chart = next(

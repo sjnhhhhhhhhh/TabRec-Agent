@@ -14,6 +14,7 @@ from .nodes import (
     prepare_answer_repair,
     prepare_output_repair,
     prepare_run,
+    resolve_retrieval_ambiguity,
     retrieve_tables,
     route_intent,
     review_output,
@@ -25,9 +26,19 @@ from .state import AgentState
 
 
 def route_after_retrieval(state: AgentState) -> str:
-    if state.get("retrieval_hits"):
-        return "has_hits"
-    return "no_hits"
+    if not state.get("retrieval_hits"):
+        return "no_hits"
+    config = state.get("config") or MainAgentConfig()
+    if (
+        config.enable_retrieval_disambiguation
+        and config.retrieval_disambiguation_strategy == "score"
+    ):
+        return "score_disambiguation"
+    return "model_planner"
+
+
+def route_after_basic_retrieval(state: AgentState) -> str:
+    return "has_hits" if state.get("retrieval_hits") else "no_hits"
 
 
 def route_after_verification(state: AgentState) -> str:
@@ -112,12 +123,13 @@ def route_after_output_review(state: AgentState) -> str:
     return "repair"
 
 
-def build_react_graph():
+def build_react_graph(checkpointer=None):
     graph = StateGraph(AgentState)
 
     graph.add_node("prepare_run", prepare_run)
     graph.add_node("mark_retrieval_attempt", mark_retrieval_attempt)
     graph.add_node("retrieve_tables", retrieve_tables)
+    graph.add_node("resolve_retrieval_ambiguity", resolve_retrieval_ambiguity)
     graph.add_node("route_intent", route_intent)
     graph.add_node("build_rag_context", build_rag_context)
     graph.add_node("mark_react_step", mark_react_step)
@@ -137,10 +149,12 @@ def build_react_graph():
         "retrieve_tables",
         route_after_retrieval,
         {
-            "has_hits": "route_intent",
+            "score_disambiguation": "resolve_retrieval_ambiguity",
+            "model_planner": "route_intent",
             "no_hits": "synthesize",
         },
     )
+    graph.add_edge("resolve_retrieval_ambiguity", "route_intent")
     graph.add_edge("route_intent", "build_rag_context")
     graph.add_edge("build_rag_context", "mark_react_step")
     graph.add_edge("mark_react_step", "plan_react_action")
@@ -177,7 +191,7 @@ def build_react_graph():
     graph.add_edge("prepare_answer_repair", "synthesize")
     graph.add_edge("prepare_output_repair", "mark_react_step")
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def build_subagent_graph():
@@ -197,7 +211,7 @@ def build_subagent_graph():
     graph.add_edge("mark_retrieval_attempt", "retrieve_tables")
     graph.add_conditional_edges(
         "retrieve_tables",
-        route_after_retrieval,
+        route_after_basic_retrieval,
         {
             "has_hits": "build_rag_context",
             "no_hits": "synthesize",
@@ -237,7 +251,7 @@ def build_direct_graph():
     graph.add_edge("mark_retrieval_attempt", "retrieve_tables")
     graph.add_conditional_edges(
         "retrieve_tables",
-        route_after_retrieval,
+        route_after_basic_retrieval,
         {
             "has_hits": "build_rag_context",
             "no_hits": "synthesize",
@@ -260,5 +274,5 @@ def build_direct_graph():
     return graph.compile()
 
 
-def build_graph():
-    return build_react_graph()
+def build_graph(checkpointer=None):
+    return build_react_graph(checkpointer=checkpointer)

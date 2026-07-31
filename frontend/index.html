@@ -8,6 +8,13 @@
   </head>
   <body>
     <div class="app-shell">
+      <div class="geometry-layer app-geometry" aria-hidden="true">
+        <i class="geo geo-1"></i><i class="geo geo-2"></i><i class="geo geo-3"></i>
+        <i class="geo geo-4"></i><i class="geo geo-5"></i><i class="geo geo-6"></i>
+        <i class="geo geo-7"></i><i class="geo geo-8"></i><i class="geo geo-9"></i>
+        <i class="geo geo-10"></i><i class="geo geo-11"></i><i class="geo geo-12"></i>
+      </div>
+
       <aside class="sidebar" aria-label="对话管理">
         <div class="brand">
           <div class="brand-mark">T</div>
@@ -17,9 +24,19 @@
           </div>
         </div>
 
+        <button class="home-nav active" id="homeButton" type="button">
+          <span>⌂</span>
+          工作台总览
+        </button>
+
         <button class="new-chat" id="newChatButton" type="button">
           <span>+</span>
           新建提问
+        </button>
+
+        <button class="knowledge-nav" id="knowledgeButton" type="button">
+          <span>▤</span>
+          知识库管理
         </button>
 
         <div class="sidebar-section">
@@ -36,16 +53,133 @@
       <main class="main-panel">
         <header class="topbar">
           <div>
-            <p class="eyebrow">Table Retrieval + Agent Analysis</p>
-            <h2>面向企业 Excel 知识库的问答、计算与可视化</h2>
+            <p class="eyebrow" id="topbarEyebrow">Table Retrieval + Agent Analysis</p>
+            <h2 id="topbarTitle">面向企业 Excel 知识库的问答、计算与可视化</h2>
           </div>
-          <div class="mode-switch" aria-label="Agent 模式">
-            <button class="mode active" data-mode="react" type="button">ReAct V2</button>
+          <div class="mode-switch" aria-label="页面视图">
+            <button class="mode active" id="homeTopButton" type="button">总览</button>
+            <button class="mode" id="chatViewButton" type="button">问答</button>
+            <button class="mode" id="knowledgeTopButton" type="button">知识库</button>
           </div>
         </header>
 
-        <section class="workspace">
+        <section class="home-view geometric-home" id="homeView">
+          <div class="geometric-canvas">
+            <div class="canvas-actions">
+              <button id="loginDemoButton" type="button">登录</button>
+              <button id="supportDemoButton" type="button">支持我们</button>
+            </div>
+
+            <section class="canvas-intro" aria-labelledby="dashboardTitle">
+              <p class="hero-kicker"><span></span> TABREC ENTERPRISE KNOWLEDGE</p>
+              <h1 id="dashboardTitle">企业 Excel 知识库，<br />找表、计算、画图，<br class="compact-break" />一问即得。</h1>
+              <p>散落在表格里的答案，让 TabRec 跑一趟带回来。</p>
+              <div class="canvas-primary-actions">
+                <button class="hero-primary" id="homeAskButton" type="button">开始提问 <span>→</span></button>
+                <button class="hero-secondary" id="homeIngestButton" type="button">上传 Excel</button>
+              </div>
+              <div class="canvas-status">
+                <span class="hero-status-dot"></span>
+                <strong id="heroStatusText">正在连接知识库</strong>
+                <span id="heroStatusDetail">读取索引状态</span>
+              </div>
+            </section>
+
+            <section class="canvas-visuals" aria-label="知识库可视化概览">
+              <article class="visual-panel visual-main">
+                <div class="visual-heading">
+                  <div><p class="eyebrow">Activity</p><h3>最近使用情况</h3></div>
+                  <div class="activity-summary"><strong id="activityTotal">0</strong> 次提问</div>
+                </div>
+                <div class="heatmap-wrap">
+                  <div class="heatmap-months" id="heatmapMonths"></div>
+                  <div class="heatmap-body">
+                    <div class="heatmap-days"><span>一</span><span>三</span><span>五</span></div>
+                    <div class="activity-heatmap" id="activityHeatmap" aria-label="最近 14 周提问热力图"></div>
+                  </div>
+                </div>
+                <div class="heatmap-footer">
+                  <span id="activityCaption">最近 14 周的知识库使用记录</span>
+                  <div class="heatmap-legend"><span>少</span><i></i><i></i><i></i><i></i><i></i><span>多</span></div>
+                </div>
+              </article>
+
+              <article class="visual-panel visual-small visual-popular">
+                <div class="visual-heading">
+                  <div><p class="eyebrow">Frequently Used</p><h3>最近常翻</h3></div>
+                  <span class="demo-badge" id="popularDataBadge">演示</span>
+                </div>
+                <div class="popular-list" id="popularWorkbookList"></div>
+              </article>
+
+              <article class="visual-panel visual-small visual-library">
+                <div class="visual-heading">
+                  <div><p class="eyebrow">Inventory</p><h3>文档库构成</h3></div>
+                  <span class="index-health" id="dashboardIndexHealth">检查中</span>
+                </div>
+                <div class="canvas-library-line">
+                  <div class="library-total"><strong id="libraryTotalFiles">--</strong><span>个工作簿</span></div>
+                  <div class="library-legend">
+                    <div><span class="legend-dot cn"></span><strong>中文</strong><em id="chineseLibraryCount">--</em></div>
+                    <div><span class="legend-dot en"></span><strong>英文</strong><em id="englishLibraryCount">--</em></div>
+                  </div>
+                </div>
+                <div class="library-composition" id="libraryComposition">
+                  <span class="library-cn" style="width: 58%"></span><span class="library-en" style="width: 42%"></span>
+                </div>
+                <button class="panel-link" id="homeBrowseKnowledgeButton" type="button">管理文档库 <span>→</span></button>
+              </article>
+            </section>
+
+            <aside class="canvas-mascot">
+              <span class="mascot-wave">嗨，今天想翻哪张表？</span>
+              <img src="./assets/tabrec-horse-glasses.png" alt="从页面右侧探头挥手、戴圆框眼镜的 TabRec 小马" />
+            </aside>
+
+            <section class="canvas-metrics" aria-label="知识库核心指标">
+              <div><span>知识库</span><strong id="dashboardLibraryCount">2</strong><small id="dashboardLibraryMeta">中文库 · 英文库</small></div>
+              <div><span>Excel</span><strong id="dashboardWorkbookCount">--</strong><small id="dashboardWorkbookMeta">正在读取索引</small></div>
+              <div><span>Chunk</span><strong id="dashboardChunkCount">--</strong><small>检索语料单元</small></div>
+              <div><span>提问</span><strong id="dashboardQueryCount">0</strong><small id="dashboardQueryMeta">本机记录</small></div>
+            </section>
+
+            <div class="canvas-shortcuts" hidden>
+              <button id="quickAskButton" type="button">提问</button>
+              <button id="quickUploadButton" type="button">入库</button>
+            </div>
+          </div>
+
+          <div class="demo-toast" id="demoToast" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="workspace" hidden>
           <div class="chat-column">
+            <div class="chat-runbar" aria-label="当前任务进度">
+              <div class="analysis-progress" id="analysisProgress">
+                <div class="progress-step active">
+                  <span></span>
+                  <strong>检索表格</strong>
+                  <small>等待</small>
+                </div>
+                <div class="progress-step">
+                  <span></span>
+                  <strong>理解与规划</strong>
+                  <small>等待</small>
+                </div>
+                <div class="progress-step">
+                  <span></span>
+                  <strong>执行与探索</strong>
+                  <small>等待</small>
+                </div>
+                <div class="progress-step">
+                  <span></span>
+                  <strong>生成与审查</strong>
+                  <small>等待</small>
+                </div>
+              </div>
+              <div class="progress-status" id="progressStatus">等待任务</div>
+            </div>
+
             <div class="message-stream" id="messageStream" aria-live="polite">
               <div class="empty-state" id="emptyState">
                 <div class="empty-icon">⌁</div>
@@ -75,49 +209,84 @@
               <button id="submitButton" type="submit">发送</button>
             </form>
           </div>
+        </section>
 
-          <aside class="inspector" aria-label="证据与可视化面板">
-            <div class="inspector-header">
-              <div>
-                <p class="eyebrow">Evidence</p>
-                <h3>证据与图表</h3>
-              </div>
-              <button class="ghost-button" id="clearInspectorButton" type="button">清空</button>
+        <section class="knowledge-view" id="knowledgeView" hidden>
+          <div class="knowledge-toolbar">
+            <div>
+              <p class="knowledge-summary" id="knowledgeSummary">正在读取知识库状态</p>
+              <p class="knowledge-path" id="knowledgePath"></p>
             </div>
+            <button class="ghost-button" id="refreshKnowledgeButton" type="button">刷新</button>
+          </div>
 
-            <div class="analysis-progress" id="analysisProgress">
-              <div class="progress-step active">
-                <span></span>
-                <strong>检索表格</strong>
-                <small>等待</small>
+          <div class="knowledge-grid">
+            <section class="upload-panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">Ingestion</p>
+                  <h3>上传 Excel 并入库</h3>
+                </div>
+                <span class="index-badge" id="indexBadge">检查中</span>
               </div>
-              <div class="progress-step">
-                <span></span>
-                <strong>理解与规划</strong>
-                <small>等待</small>
-              </div>
-              <div class="progress-step">
-                <span></span>
-                <strong>执行与探索</strong>
-                <small>等待</small>
-              </div>
-              <div class="progress-step">
-                <span></span>
-                <strong>生成与审查</strong>
-                <small>等待</small>
-              </div>
-            </div>
-            <div class="progress-status" id="progressStatus">
-              等待任务
-            </div>
 
-            <div class="artifact-stack" id="artifactStack">
-              <div class="hint-card">
-                <strong>TabRec V2 后端</strong>
-                <p>已接入 LangGraph ReAct 主 Agent、只读 RAG adapter、证据表格和图表结果预览。</p>
+              <div class="language-switch" aria-label="文档语言">
+                <button class="language-option active" data-language="chinese" type="button">中文库</button>
+                <button class="language-option" data-language="english" type="button">英文库</button>
               </div>
-            </div>
-          </aside>
+
+              <button class="upload-dropzone" id="uploadDropzone" type="button">
+                <span class="upload-symbol">＋</span>
+                <strong>选择或拖入 Excel 文件</strong>
+                <small>当前支持 .xlsx，上传后将在后台刷新检索索引</small>
+              </button>
+              <input id="workbookInput" type="file" accept=".xlsx" hidden />
+
+              <div class="selected-file" id="selectedFile" hidden>
+                <div>
+                  <strong id="selectedFileName"></strong>
+                  <span id="selectedFileSize"></span>
+                </div>
+                <button id="removeSelectedFile" type="button" aria-label="移除文件">×</button>
+              </div>
+
+              <label class="replace-option">
+                <input id="replaceExisting" type="checkbox" />
+                <span>同名文件存在时覆盖</span>
+              </label>
+
+              <button class="primary-action" id="uploadWorkbookButton" type="button" disabled>
+                上传并开始入库
+              </button>
+
+              <div class="ingestion-job" id="ingestionJob" hidden>
+                <div class="job-line">
+                  <strong id="jobTitle">正在处理</strong>
+                  <span id="jobStatus">运行中</span>
+                </div>
+                <div class="job-progress"><span id="jobProgressBar"></span></div>
+                <p id="jobMessage"></p>
+                <small id="jobMeta"></small>
+              </div>
+
+              <p class="ingestion-note">
+                Dense 向量按 Workbook 哈希增量更新，BM25 使用全部 Chunk 快速重算；旧索引会持续服务到新索引完整生效。
+              </p>
+            </section>
+
+            <section class="document-panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">Documents</p>
+                  <h3>知识库文件</h3>
+                </div>
+                <span class="document-count" id="documentCount">0 个</span>
+              </div>
+              <div class="document-list" id="documentList">
+                <div class="document-empty">暂无可显示的 Excel 文件</div>
+              </div>
+            </section>
+          </div>
         </section>
       </main>
     </div>

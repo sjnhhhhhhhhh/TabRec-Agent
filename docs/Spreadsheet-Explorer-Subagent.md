@@ -14,15 +14,18 @@ Mock 模式继续绕过探索，保证原有快速测试稳定。
 
 ## 独立边界
 
-Subagent 从 `tabrec_agent/skills/spreadsheet_explorer.md` 加载独立提示词，并拥有自己的 LangGraph State、Observation、步数和渲染预算。它只能调用：
+Subagent 从 `tabrec_agent/skills/spreadsheet_explorer.md` 加载独立提示词，并拥有自己的 LangGraph State、Observation、步数和渲染预算。当前采用“原始坐标优先”的探索顺序，不再把 `TableIR.cell_range` 和解析列名视为事实。它只能调用：
 
 - `inspect_region`
+- `profile_grid`
 - `search_cells`
 - `render_region`
 - `visual_inspect`
 - `finish`
 
-默认最多执行 3 个动作、渲染 1 次。它不能修改 Workbook、执行最终计算或直接回答用户。
+默认最多执行 3 个动作、渲染 1 次。它不能修改 Workbook、执行最终计算或直接回答用户。`inspect_region` 默认读取源 Sheet 的真实使用区域，并额外返回顶部 3 行、左侧 3 列组成的 `axis_snapshot`、合并单元格、公式和当前 TableIR 投影。模型据此提出 `data_range`、`row_label_columns` 和 `column_header_rows`，再交给 `profile_grid` 从源单元格机械枚举并排序。
+
+需要注意：主 Agent 会先基于 TableIR 尝试生成 QuerySpec；只有计划低置信、表头存在解析问题、执行失败或输出审查要求修复时才会进入 Explorer。强制先看顶部 3 行和左侧 3 列，是 Explorer Subgraph 内部的约束，不是整个主 Agent 在首次规划前都会执行的步骤。
 
 ## 输出协议
 
@@ -49,14 +52,21 @@ reason
 
 ```text
 inspect_region
--> 仍存在表头、合并单元格、区域或行列方向问题
+-> 读取真实使用区域、首行、首列和源坐标
+-> 模型提出数据区域、行标签列和表头行
+-> 需要全表极值或比较时调用 profile_grid
+-> 仍存在表头、合并单元格、区域或行列方向问题，或连续两次 replan 无进展
 -> render_region
 -> visual_inspect
 -> ExplorationReport
 -> 主 Agent 结构化校验和重规划
 ```
 
-渲染图片缓存在 `.tabrec_cache/explorer_renders/`。多模态模型只判断布局、实体类型、表头层级和问题前提冲突，不直接从截图计算答案。
+渲染图片缓存在 `.tabrec_cache/explorer_renders/`。多模态模型只判断布局、实体类型、表头层级和问题前提冲突，不直接从截图计算答案。最终数值必须回到 `profile_grid` 或其他源单元格工具验证。
+
+详细流程图见 `docs/坐标优先SpreadsheetExplorer-Subgraph流程图.html`。
+
+当前所有主 Agent 工具、Explorer 工具、QuerySpec 操作及能力缺口见 `docs/当前工具与QuerySpec操作清单.md`。
 
 ## 配置
 

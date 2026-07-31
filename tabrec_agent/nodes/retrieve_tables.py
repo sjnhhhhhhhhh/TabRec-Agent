@@ -4,11 +4,12 @@ from tabrec_agent.state import AgentState
 
 def retrieve_tables(state: AgentState) -> dict:
     input_payload = state["input"]
+    retrieval_query = input_payload.contextual_query()
     if input_payload.oracle_workbook_paths:
         from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
 
         result = MiMoRAGAdapter().load_oracle_workbooks(
-            input_payload.user_query,
+            retrieval_query,
             input_payload.oracle_workbook_paths,
             max_tables=max(input_payload.top_k, 8),
         )
@@ -23,7 +24,7 @@ def retrieve_tables(state: AgentState) -> dict:
     try:
         from tabrec_agent.integrations.mimo_rag import search_mimo_rag
 
-        result = search_mimo_rag(input_payload.user_query, top_k=input_payload.top_k)
+        result = search_mimo_rag(retrieval_query, top_k=input_payload.top_k)
         if result.hits:
             return {
                 "retrieval_hits": result.hits,
