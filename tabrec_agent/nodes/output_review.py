@@ -87,6 +87,10 @@ def prepare_output_repair(state: AgentState) -> dict:
     review = state["artifact_review"]
     spec = state.get("query_spec")
     preserve_visual_context = bool(spec and spec.operation == "visualize")
+    sandbox_only = bool(
+        state.get("config")
+        and state["config"].execution_mode == "sandbox_only"
+    )
     preserved_observations = [
         item
         for item in state.get("tool_observations", [])
@@ -100,6 +104,10 @@ def prepare_output_repair(state: AgentState) -> dict:
             "visual_inspect",
             "profile_table",
         }
+        or (
+            sandbox_only
+            and item.tool_name in {"run_pandas_sandbox", "generate_chart"}
+        )
         or (
             preserve_visual_context
             and (

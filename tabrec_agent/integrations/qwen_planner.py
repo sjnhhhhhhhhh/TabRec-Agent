@@ -939,6 +939,155 @@ Output-review feedback:
     )
 
 
+def choose_sandbox_only_action(
+    user_query: str,
+    tables: list[TableIR],
+    observations: list[ToolObservation],
+    config: MainAgentConfig,
+    *,
+    task_route: Any = None,
+    repair_feedback: str = "",
+) -> ReActAction:
+    """Choose the next action without creating or consulting a QuerySpec."""
+
+    table_summaries = [
+        {
+            "table_index": index,
+            "table_id": table.table_id,
+            "workbook": Path(table.workbook_id).name,
+            "sheet": table.sheet_name,
+            "range": table.cell_range,
+            "title": table.title,
+            "row_count": len(table.rows),
+            "columns": table.columns,
+            "sample_rows": _safe_preview_rows(table.rows, 3),
+            "parser_issues": table.metadata.get("parser_issues", []),
+        }
+        for index, table in enumerate(tables[:8])
+    ]
+    observation_payload = [
+        _main_agent_observation_payload(item)
+        for item in observations[-8:]
+    ]
+    route_payload = (
+        task_route.model_dump()
+        if hasattr(task_route, "model_dump")
+        else task_route
+    )
+    prompt = f"""
+You are the sole controller of a read-only Excel analysis agent. There is no
+planner and no QuerySpec. You must understand the user's task, inspect source
+data when necessary, write the Pandas program, read its result or error, and
+repair your work until the requested answer is supported by evidence.
+
+Choose exactly one next action:
+- inspect_region: inspect real workbook cells, formulas, merged ranges and axes.
+  args={{"table_index":0,"range":"A1:M30"}}; omit range to inspect the bounded
+  used range.
+- search_cells: locate literal entities or labels in one/all candidates.
+  args={{"table_index":-1,"terms":["keyword"]}}
+- profile_grid: enumerate a rectangular matrix after its row and column axes are
+  understood.
+- render_region or visual_inspect: use only when cell structure is insufficient
+  to interpret a difficult visual layout.
+- run_pandas_sandbox: execute one read-only Pandas program.
+  args={{"table_indices":[0],"code":"..."}}
+- generate_chart: render the latest successful sandbox result. Provide
+  args={{"chart_type":"bar|line|scatter|pie|doughnut|radar",
+  "x_column":"exact result column","y_column":"exact numeric result column",
+  "title":"...","x_axis_label":"...","y_axis_label":"..."}}.
+- ask_clarification: only when source evidence remains genuinely ambiguous after
+  reasonable inspection.
+
+Sandbox contract:
+- `pd`, `np`, `math`, `re`, `to_number`, `to_numeric_series`, `tables`, and
+  `df` are preloaded. Imports and file/network access are forbidden.
+- Selected parsed sheets are `tables["table_0"]`, `tables["table_1"]`, ...;
+  `df` aliases the first selected table.
+- Successful inspect_region actions add `raw_region_N` wide coordinate tables
+  and `raw_cells_N` long cell tables to `tables`.
+- Code must assign the requested final value/table to `result` and supporting
+  source rows to `evidence`. Keep source lineage columns whenever possible.
+- Use all relevant rows. Check the source row count before aggregation; do not
+  silently answer from previews or a bounded inspected region when the parsed
+  sheet contains more rows.
+- Use `to_numeric_series`/`to_number` for spreadsheet numbers, percentages,
+  currencies and inconsistent separators.
+
+Control policy:
+1. Treat the original user question as immutable. Preserve its entities,
+   temporal grain, formula, units and requested output shape.
+2. The candidate metadata is orientation, not proof. If headers, layout, sheet
+   alignment or business meaning are uncertain, inspect source cells first.
+3. For a normal parsed table with clear columns, write one complete Pandas
+   program immediately. Do not create a separate plan.
+4. After a sandbox error, repair the previous code using the exact error and
+   available columns. Do not repeat identical failed code.
+5. Do not finish from prose reasoning. A factual answer requires a successful
+   sandbox result and evidence. A chart additionally requires generate_chart.
+6. Do not invent a business meaning, formula, entity, unit or value absent from
+   the workbook.
+
+Return strict JSON only:
+{{"tool_name":"...","rationale":"...","args":{{...}}}}
+
+User question:
+{user_query}
+
+Intent hint (not an execution plan):
+{json.dumps(route_payload, ensure_ascii=False, default=str, indent=2)}
+
+Candidate sheets:
+{json.dumps(table_summaries, ensure_ascii=False, default=str, indent=2)}
+
+Recent observations and prior code/errors:
+{json.dumps(observation_payload, ensure_ascii=False, default=str, indent=2)}
+
+Output-review feedback:
+{repair_feedback or "(none)"}
+""".strip()
+    content = chat_with_qwen(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Control a spreadsheet analysis loop and return one strict "
+                    "JSON tool action. Never answer in prose."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        config,
+        purpose="sandbox_only_action",
+    )
+    raw = _extract_json(content)
+    allowed = {
+        "inspect_region",
+        "search_cells",
+        "profile_grid",
+        "render_region",
+        "visual_inspect",
+        "run_pandas_sandbox",
+        "generate_chart",
+        "ask_clarification",
+    }
+    tool_name = raw.get("tool_name")
+    if tool_name not in allowed:
+        raise ValueError(f"Unsupported sandbox-only action: {tool_name}")
+    args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+    if tool_name == "run_pandas_sandbox":
+        args["code"] = _strip_preloaded_imports(
+            _strip_code_fences(str(args.get("code") or ""))
+        ).strip()
+        if not args["code"]:
+            raise ValueError("run_pandas_sandbox requires non-empty code")
+    return ReActAction(
+        tool_name=tool_name,
+        rationale=str(raw.get("rationale") or "Sandbox-only evidence-driven action."),
+        args=args,
+    )
+
+
 def _main_agent_observation_payload(
     observation: ToolObservation,
 ) -> dict[str, Any]:

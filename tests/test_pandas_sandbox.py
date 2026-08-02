@@ -91,6 +91,106 @@ result = {"最大金额": values.max()}
     assert output.result_rows == [{"最大金额": 507400.0}]
 
 
+def test_sandbox_only_controller_skips_query_spec(monkeypatch):
+    table = TableIR(
+        table_id="income:Sheet1",
+        workbook_id="income.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        columns=["姓名", "收入"],
+        rows=[{"姓名": "稻壳1", "收入": 500}],
+    )
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner.planner_available",
+        lambda config: True,
+    )
+    monkeypatch.setattr(
+        "tabrec_agent.integrations.qwen_planner.choose_sandbox_only_action",
+        lambda *args, **kwargs: ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Calculate directly.",
+            args={
+                "table_indices": [0],
+                "code": "result = df[['姓名', '收入']]\nevidence = result",
+            },
+        ),
+    )
+
+    planned = plan_react_action(
+        {
+            "input": InputPayload(user_query="谁的收入最高？", index_name="benchmark"),
+            "config": MainAgentConfig(execution_mode="sandbox_only"),
+            "retrieved_tables": [table],
+            "task_route": TaskRoute(operation="analyze"),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert planned["pending_action"].tool_name == "run_pandas_sandbox"
+    assert "query_spec" not in planned
+
+
+def test_pandas_sandbox_executes_without_query_spec_and_can_render_chart():
+    table = TableIR(
+        table_id="income:Sheet1",
+        workbook_id="income.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        columns=["月份", "收入"],
+        rows=[
+            {"月份": "1月", "收入": 500},
+            {"月份": "2月", "收入": 800},
+        ],
+    )
+    state = {
+        "input": InputPayload(user_query="画出每月收入", index_name="benchmark"),
+        "config": MainAgentConfig(execution_mode="sandbox_only"),
+        "retrieved_tables": [table],
+        "task_route": TaskRoute(operation="visualize", needs_chart=True),
+        "pending_action": ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Prepare chart data.",
+            args={
+                "table_indices": [0],
+                "code": "result = df[['月份', '收入']]\nevidence = result",
+            },
+        ),
+        "tool_observations": [],
+        "route_history": [],
+        "react_step": 1,
+    }
+
+    executed = execute_react_action(state)
+    assert executed["compute_result"].success is True
+    assert executed["tool_observations"][-1].data["result_rows"][1]["收入"] == 800
+
+    charted = execute_react_action(
+        {
+            **state,
+            **executed,
+            "pending_action": ReActAction(
+                tool_name="generate_chart",
+                rationale="Render verified rows.",
+                args={
+                    "chart_type": "bar",
+                    "x_column": "月份",
+                    "y_column": "收入",
+                    "title": "月度收入",
+                },
+            ),
+            "react_step": 2,
+        }
+    )
+
+    assert charted["compute_result"].success is True
+    assert charted["tool_observations"][-1].tool_name == "generate_chart"
+    assert charted["tool_observations"][-1].data["source"] == "pandas_sandbox"
+
+
 @pytest.mark.parametrize(
     "code",
     [

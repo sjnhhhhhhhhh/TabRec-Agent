@@ -70,6 +70,7 @@ class MainAgentConfig(BaseModel):
     react_max_steps: int = 8
     output_review_max_steps: int = 2
     compute_max_steps: int = 6
+    execution_mode: Literal["hybrid", "sandbox_only"] = "sandbox_only"
     planner_provider: Literal["auto", "dashscope", "rule"] = "auto"
     planner_model: str = "qwen-plus"
     follow_up_router_model: str = "qwen-turbo"

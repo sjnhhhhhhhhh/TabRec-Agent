@@ -66,6 +66,19 @@ def plan_react_action(state: AgentState) -> dict:
         )
         return _planned_action(state, action, updates)
 
+    if _sandbox_only_enabled(state):
+        action, controller_error = _choose_sandbox_only_action(state)
+        if controller_error:
+            updates["errors"] = [
+                *state.get("errors", []),
+                AgentError(
+                    node="sandbox_only_controller",
+                    message=controller_error,
+                    detail={"fallback": action.tool_name},
+                ),
+            ]
+        return _planned_action(state, action, updates)
+
     spec = state.get("query_spec")
     decision_state = state
     if spec is None:
@@ -180,6 +193,59 @@ def plan_react_action(state: AgentState) -> dict:
     else:
         action = _default_action_for_spec(state, spec)
     return _planned_action(state, action, updates)
+
+
+def _sandbox_only_enabled(state: AgentState) -> bool:
+    config = state.get("config")
+    return bool(
+        config
+        and config.execution_mode == "sandbox_only"
+        and config.planner_provider != "rule"
+        and not state["input"].index_name.startswith("mock")
+    )
+
+
+def _choose_sandbox_only_action(
+    state: AgentState,
+) -> tuple[ReActAction, str | None]:
+    try:
+        from tabrec_agent.integrations.qwen_planner import (
+            choose_sandbox_only_action,
+            planner_available,
+        )
+
+        config = state["config"]
+        if not planner_available(config):
+            raise RuntimeError("Sandbox-only controller model is unavailable.")
+        return (
+            choose_sandbox_only_action(
+                state["input"].contextual_query(),
+                state["retrieved_tables"],
+                state.get("tool_observations", []),
+                config,
+                task_route=state.get("task_route"),
+                repair_feedback=state.get("repair_feedback", ""),
+            ),
+            None,
+        )
+    except Exception as error:  # noqa: BLE001
+        has_source_observation = any(
+            item.tool_name in INLINE_EXPLORER_TOOLS
+            for item in state.get("tool_observations", [])
+        )
+        if not has_source_observation:
+            action = ReActAction(
+                tool_name="inspect_region",
+                rationale="Inspect source cells after controller failure.",
+                args={"table_index": 0},
+            )
+        else:
+            action = ReActAction(
+                tool_name="ask_clarification",
+                rationale="The sandbox-only controller could not continue safely.",
+                args={"question": "当前分析执行失败，请稍后重试或补充更明确的分析范围。"},
+            )
+        return action, str(error)
 
 
 def _should_generate_chart_from_existing_result(
@@ -1897,7 +1963,7 @@ def _run_calculation(state: AgentState, action: ReActAction) -> dict:
 
 
 def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
-    spec = state["query_spec"]
+    spec = state.get("query_spec")
     config = state.get("config")
     if not config or not config.enable_pandas_sandbox:
         return _failed_tool(
@@ -1922,8 +1988,16 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         requested_indices
         if isinstance(requested_indices, list) and requested_indices
         else spec.target_table_indices
+        if spec is not None
+        else []
     ) or [
-        _safe_table_index(action.args.get("table_index", spec.target_table_index), state)
+        _safe_table_index(
+            action.args.get(
+                "table_index",
+                spec.target_table_index if spec is not None else 0,
+            ),
+            state,
+        )
     ]
     table_indices = list(
         dict.fromkeys(_safe_table_index(index, state) for index in table_indices)
@@ -1936,7 +2010,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         frame = _prepared_frame(
             table,
             spec,
-            apply_plan_filters=not bool(action_code),
+            apply_plan_filters=bool(spec is not None and not action_code),
         )
         frame["_source_table_id"] = table.table_id
         frame["来源工作簿"] = _workbook_name(table.workbook_id)
@@ -2009,7 +2083,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
     )
     if not has_lineage:
         evidence_frame = (
-            combined.head(min(spec.limit, 20)).copy()
+            combined.head(min(spec.limit if spec is not None else 20, 20)).copy()
             if not combined.empty
             else pd.DataFrame.from_records(sandbox_result.result_rows)
         )
@@ -2046,7 +2120,15 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
     ]
     result = ComputeResult(
         value=message,
-        intermediate_steps=_plan_steps(spec, len(combined))
+        intermediate_steps=(
+            _plan_steps(spec, len(combined))
+            if spec is not None
+            else [
+                "execution mode: sandbox_only",
+                f"selected table indices: {table_indices}",
+                f"source rows available: {len(combined)}",
+            ]
+        )
         + [
             f"pandas sandbox: {sandbox_result.result_type}; tables={len(table_indices)}",
             f"result rows: {len(result_rows)}; truncated={sandbox_result.truncated}",
@@ -2057,7 +2139,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         trace=trace,
     )
 
-    if spec.operation == "visualize":
+    if spec is not None and spec.operation == "visualize":
         planned_x = spec.x_column or spec.group_by
         planned_y = spec.y_column or spec.value_column or spec.metric
         x_column, y_column = _resolve_sandbox_chart_columns(
@@ -3040,7 +3122,9 @@ def _period_rows(
 
 
 def _generate_chart(state: AgentState, action: ReActAction) -> dict:
-    spec = state["query_spec"]
+    spec = state.get("query_spec")
+    if spec is None:
+        return _generate_chart_from_sandbox_result(state, action)
     table_index = _safe_table_index(action.args.get("table_index", 0), state)
     table = state["retrieved_tables"][table_index]
     frame = _prepared_frame(table, spec)
@@ -3126,6 +3210,94 @@ def _generate_chart(state: AgentState, action: ReActAction) -> dict:
                 action="generate_chart",
                 observation=observation.message,
             )
+        ],
+    )
+    return {
+        **_append_observation(state, observation),
+        "compute_result": result,
+    }
+
+
+def _generate_chart_from_sandbox_result(
+    state: AgentState,
+    action: ReActAction,
+) -> dict:
+    sandbox_observation = next(
+        (
+            item
+            for item in reversed(state.get("tool_observations", []))
+            if item.tool_name == "run_pandas_sandbox" and item.success
+        ),
+        None,
+    )
+    rows = (
+        sandbox_observation.data.get("result_rows", [])
+        if sandbox_observation is not None
+        else []
+    )
+    x_column = str(action.args.get("x_column") or "")
+    y_column = str(action.args.get("y_column") or "")
+    if (
+        not rows
+        or not x_column
+        or not y_column
+        or x_column == y_column
+        or any(x_column not in row or y_column not in row for row in rows)
+    ):
+        return _failed_tool(
+            state,
+            "generate_chart",
+            "Sandbox chart requires result rows and exact x/y result columns.",
+            {
+                "x_column": x_column,
+                "y_column": y_column,
+                "available_columns": list(rows[0]) if rows else [],
+            },
+        )
+    if not any(_as_number(row.get(y_column)) is not None for row in rows):
+        return _failed_tool(
+            state,
+            "generate_chart",
+            f"Sandbox chart y column {y_column!r} has no numeric values.",
+            {"available_columns": list(rows[0])},
+        )
+
+    chart_type = str(action.args.get("chart_type") or "bar")
+    observation = ToolObservation(
+        tool_name="generate_chart",
+        success=True,
+        message=(
+            f"Prepared {chart_type} chart from sandbox result using "
+            f"x={x_column}, y={y_column}."
+        ),
+        data={
+            "chart_type": chart_type,
+            "x_column": x_column,
+            "y_column": y_column,
+            "x_axis_label": action.args.get("x_axis_label") or x_column,
+            "y_axis_label": action.args.get("y_axis_label") or y_column,
+            "title": action.args.get("title") or f"{y_column}（按{x_column}）",
+            "rows": rows,
+            "source": "pandas_sandbox",
+        },
+    )
+    previous = state.get("compute_result")
+    result = ComputeResult(
+        value=f"已生成 {chart_type} 图，共 {len(rows)} 个数据点。",
+        intermediate_steps=[
+            *(previous.intermediate_steps if previous is not None else []),
+            f"chart: {chart_type}; x={x_column}; y={y_column}",
+        ],
+        cited_cells=previous.cited_cells if previous is not None else [],
+        success=True,
+        trace=[
+            *(previous.trace if previous is not None else []),
+            AgentTraceStep(
+                step=state.get("react_step", 0),
+                thought="Render chart from the verified sandbox result rows.",
+                action="generate_chart",
+                observation=observation.message,
+            ),
         ],
     )
     return {
@@ -3253,7 +3425,7 @@ def _execute_compare(state: AgentState, spec: QuerySpec) -> dict:
 
 def _prepared_frame(
     table: Any,
-    spec: QuerySpec,
+    spec: QuerySpec | None,
     *,
     apply_plan_filters: bool = True,
 ) -> pd.DataFrame:
@@ -3266,7 +3438,7 @@ def _prepared_frame(
     frame = frame[~frame.apply(_is_summary_row, axis=1)]
     return (
         _apply_filters(frame, spec.filter_conditions)
-        if apply_plan_filters
+        if apply_plan_filters and spec is not None
         else frame
     )
 

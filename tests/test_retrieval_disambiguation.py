@@ -59,6 +59,7 @@ def _state(query: str = "哪个项目的收入最高") -> AgentState:
         "input": InputPayload(user_query=query),
         "config": MainAgentConfig(
             retrieval_disambiguation_score_ratio=0.92,
+            execution_mode="hybrid",
         ),
         "retrieval_hits": [
             RetrievalHit(table_id="sales_a", score=0.95),

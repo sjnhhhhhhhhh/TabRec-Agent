@@ -183,7 +183,10 @@ def test_validated_named_entity_growth_executes_before_exploration(monkeypatch):
             "input": InputPayload(
                 user_query="今年运动会唐娜班比罗瑞班积分高百分之多少？"
             ),
-            "config": MainAgentConfig(planner_provider="auto"),
+            "config": MainAgentConfig(
+                planner_provider="auto",
+                execution_mode="hybrid",
+            ),
             "retrieved_tables": [target, noisy_candidate],
             "query_spec": spec,
             "tool_observations": [],

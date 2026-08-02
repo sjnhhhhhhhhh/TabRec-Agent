@@ -60,7 +60,8 @@ def synthesize(state: AgentState) -> dict:
 def _deterministic_answer(state: AgentState) -> str:
     result = state["compute_result"]
     spec = state.get("query_spec")
-    operation = spec.operation if spec else "lookup"
+    route = state.get("task_route")
+    operation = spec.operation if spec else route.operation if route else "lookup"
     observation = _latest_execution_observation(state)
     data = observation.data if observation else {}
 
