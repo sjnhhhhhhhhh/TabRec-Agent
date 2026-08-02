@@ -152,34 +152,8 @@
           <div class="demo-toast" id="demoToast" role="status" aria-live="polite"></div>
         </section>
 
-        <section class="workspace" hidden>
+        <section class="workspace" id="chatView" hidden>
           <div class="chat-column">
-            <div class="chat-runbar" aria-label="当前任务进度">
-              <div class="analysis-progress" id="analysisProgress">
-                <div class="progress-step active">
-                  <span></span>
-                  <strong>检索表格</strong>
-                  <small>等待</small>
-                </div>
-                <div class="progress-step">
-                  <span></span>
-                  <strong>理解与规划</strong>
-                  <small>等待</small>
-                </div>
-                <div class="progress-step">
-                  <span></span>
-                  <strong>执行与探索</strong>
-                  <small>等待</small>
-                </div>
-                <div class="progress-step">
-                  <span></span>
-                  <strong>生成与审查</strong>
-                  <small>等待</small>
-                </div>
-              </div>
-              <div class="progress-status" id="progressStatus">等待任务</div>
-            </div>
-
             <div class="message-stream" id="messageStream" aria-live="polite">
               <div class="empty-state" id="emptyState">
                 <div class="empty-icon">⌁</div>
@@ -209,6 +183,31 @@
               <button id="submitButton" type="submit">发送</button>
             </form>
           </div>
+
+          <aside class="inspector" aria-label="证据与溯源面板">
+            <div class="inspector-header">
+              <div>
+                <p class="eyebrow">Evidence</p>
+                <h3>证据与溯源</h3>
+              </div>
+              <button class="ghost-button" id="clearInspectorButton" type="button">清空</button>
+            </div>
+
+            <div class="analysis-progress" id="analysisProgress">
+              <div class="progress-step active"><span></span><strong>检索表格</strong><small>等待</small></div>
+              <div class="progress-step"><span></span><strong>理解与规划</strong><small>等待</small></div>
+              <div class="progress-step"><span></span><strong>执行与探索</strong><small>等待</small></div>
+              <div class="progress-step"><span></span><strong>生成与审查</strong><small>等待</small></div>
+            </div>
+            <div class="progress-status" id="progressStatus">等待任务</div>
+
+            <div class="artifact-stack" id="artifactStack">
+              <div class="hint-card">
+                <strong>证据将在这里出现</strong>
+                <p>展示召回候选、证据行、引用位置和执行信息；图表跟随最终答案显示在中间。</p>
+              </div>
+            </div>
+          </aside>
         </section>
 
         <section class="knowledge-view" id="knowledgeView" hidden>

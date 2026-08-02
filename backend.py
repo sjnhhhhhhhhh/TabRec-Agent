@@ -11,7 +11,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from pydantic import BaseModel
 
 from tabrec_agent.runtime import execute_agent as _execute_agent
-from tabrec_agent.schemas import ConversationMessage, InputPayload
+from tabrec_agent.schemas import (
+    ConversationMessage,
+    ConversationTurnContext,
+    InputPayload,
+)
 from tabrec_agent.integrations.qwen_planner import _load_env_files
 from tabrec_agent.knowledge_base import (
     KnowledgeBaseConflict,
@@ -42,6 +46,20 @@ def _conversation_history(value: Any) -> list[ConversationMessage]:
             content = content.split("\n---\n", 1)[0].strip()
         messages.append(ConversationMessage(role=role, content=content[:1600]))
     return messages
+
+
+def _conversation_contexts(value: Any) -> list[ConversationTurnContext]:
+    if not isinstance(value, list):
+        return []
+    contexts = []
+    for item in value[-3:]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            contexts.append(ConversationTurnContext.model_validate(item))
+        except (TypeError, ValueError):
+            continue
+    return contexts
 
 
 class TabRecHandler(BaseHTTPRequestHandler):
@@ -198,12 +216,14 @@ class TabRecHandler(BaseHTTPRequestHandler):
         if not question:
             raise ValueError("question is required")
         history = _conversation_history(payload.get("history"))
+        contexts = _conversation_contexts(payload.get("turn_contexts"))
         return InputPayload(
             user_query=question,
             top_k=int(payload.get("top_k") or 3),
             index_name=payload.get("index_name") or "mimo_rag_index",
             conversation_id=str(payload.get("conversation_id") or "").strip() or None,
             conversation_history=history,
+            conversation_contexts=contexts,
         )
 
     def _stream_answer(
@@ -370,7 +390,18 @@ def _node_progress_event(
     detail = ""
     index = 2
 
-    if node_name == "retrieve_tables":
+    if node_name == "resolve_follow_up":
+        decision = update.get("follow_up_decision")
+        mode = getattr(decision, "mode", "new_task")
+        index = 0
+        detail = (
+            "已判断为连续追问，将复用上一轮 Excel 数据源"
+            if mode == "continue_source"
+            else "需要扩展上一轮数据源，准备补充检索"
+            if mode == "extend_source"
+            else "已判断为新任务，准备检索知识库"
+        )
+    elif node_name == "retrieve_tables":
         hit_count = len(update.get("retrieval_hits") or [])
         table_count = len(update.get("retrieved_tables") or [])
         index = 1
@@ -428,7 +459,10 @@ def _node_progress_event(
         )
     elif node_name == "synthesize":
         index = 3
-        detail = "答案已生成，正在检查证据和图表"
+        detail = "已整理可信事实，正在组织最终回答"
+    elif node_name == "answer_agent":
+        index = 3
+        detail = "主 Agent 正在结合问题、证据和分析结果生成答案"
     elif node_name == "mark_review_step":
         step = update.get("review_step") or state.get("review_step") or 1
         index = 3
@@ -498,9 +532,14 @@ def _state_to_response(
         "mode": "langgraph_react",
         "operation": getattr(route, "operation", "unknown"),
         "answer": final_answer.answer,
+        "turn_context": _turn_context_payload(state),
         "selected_table": _selected_table(table),
         "retrieval": _retrieval_payload(state),
         "task_route": _dump(route),
+        "follow_up_decision": _dump(state.get("follow_up_decision")),
+        "conversation_context_count": len(
+            getattr(state.get("input"), "conversation_contexts", []) or []
+        ),
         "query_spec": _dump(state.get("query_spec")),
         "tool_observations": _dump(state.get("tool_observations") or []),
         "route_history": state.get("route_history", []),
@@ -519,11 +558,31 @@ def _selected_table(table: Any) -> dict[str, Any] | None:
     if table is None:
         return None
     return {
+        "table_id": getattr(table, "table_id", ""),
         "workbook": getattr(table, "workbook_id", ""),
         "workbook_path": getattr(table, "workbook_id", ""),
         "sheet": getattr(table, "sheet_name", ""),
         "row_range": [0, max(len(getattr(table, "rows", [])) - 1, 0)],
         "columns": getattr(table, "columns", []),
+    }
+
+
+def _turn_context_payload(state: dict[str, Any]) -> dict[str, Any]:
+    table = _selected_table_from_state(state)
+    selected = _selected_table(table) or {}
+    spec = state.get("query_spec")
+    final = state.get("final_answer")
+    route = state.get("task_route")
+    return {
+        "question": state["input"].user_query,
+        "answer_summary": (getattr(final, "answer", "") or "")[:1200],
+        "workbook_path": selected.get("workbook_path", ""),
+        "sheet_name": selected.get("sheet", ""),
+        "table_id": selected.get("table_id", ""),
+        "operation": getattr(route, "operation", ""),
+        "query_spec": _dump(spec) or {},
+        "evidence_range": selected.get("row_range", []),
+        "columns": selected.get("columns", []),
     }
 
 
@@ -556,7 +615,10 @@ def _retrieval_payload(state: dict[str, Any]) -> dict[str, Any]:
                 ],
             }
         )
-    return {"query": state["input"].user_query, "workbooks": workbooks}
+    return {
+        "query": state["input"].resolved_user_query or state["input"].user_query,
+        "workbooks": workbooks,
+    }
 
 
 def _result_details(state: dict[str, Any]) -> dict[str, Any]:

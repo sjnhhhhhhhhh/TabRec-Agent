@@ -421,8 +421,11 @@ def _build_prompt(
             "candidates can use filter(operator=in) -> rank -> select; and a row-wise "
             "column comparison can use derive -> filter -> select. Never invent a "
             "step operator. For a numeric difference/growth/ratio between two "
-            "periods, use the legacy period fields only when they faithfully express "
-            "the required transformation."
+            "periods or two named entities, use the legacy period fields only when "
+            "they faithfully express the required transformation. For 'A比B高百分之多少', "
+            "filter the entity column with one in-condition containing A and B, set "
+            "x_column to that entity column, value_column to the requested metric, "
+            "aggregation=growth, baseline_period=B, and target_period=A."
         ),
         "summarize": (
             "This is a summary task. State the requested focus in answer_instruction "
@@ -473,7 +476,10 @@ Rules:
    sort_order=desc, and sort_by/value_column should identify the ranking metric.
 6. For highest/lowest row selection, use aggregation=max/min or sort+limit.
 7. For growth, set aggregation=growth and identify baseline_period and
-   target_period when the question provides them.
+   target_period when the question provides them. These fields are comparison
+   anchors: they may be calendar periods or labels in x_column, such as two
+   people, classes, products, or regions. In "A比B高百分之多少", B is the
+   baseline and A is the target; calculate (A-B)/B.
 8. For charts, operation=visualize and provide x_column, y_column/value_column,
    chart_type, chart_title, axis labels, aggregation and grouping when duplicate
    categories may exist.
@@ -778,6 +784,18 @@ def choose_main_agent_action(
         and item.success
         and item.data.get("sandbox_views")
     ]
+    failed_generate_chart = any(
+        item.tool_name == "generate_chart" and not item.success
+        for item in observations
+    )
+    must_rebuild_chart_in_sandbox = failed_generate_chart and bool(raw_views)
+    chart_fallback_instruction = (
+        "MANDATORY: generate_chart already failed with the structured columns. "
+        "Do not return generate_chart again. Use run_pandas_sandbox now, read the "
+        "available raw view, and return code that produces chart-ready result rows."
+        if must_rebuild_chart_in_sandbox
+        else ""
+    )
     prompt = f"""
 You are the main ReAct controller for a read-only Excel analysis agent.
 Choose exactly one next action. The current QuerySpec is only a suggested fast
@@ -828,6 +846,8 @@ Decision policy:
 4. Never invent a column, unit, row, or business meaning that is absent from the
    source. Do not answer from sample rows yourself; use an execution tool.
 
+{chart_fallback_instruction}
+
 Return JSON only:
 {{"tool_name":"...", "rationale":"...", "args":{{...}}}}
 
@@ -877,8 +897,34 @@ Output-review feedback:
         "ask_clarification",
     }
     tool_name = raw.get("tool_name")
+    if must_rebuild_chart_in_sandbox and tool_name != "run_pandas_sandbox":
+        retry_prompt = (
+            prompt
+            + "\n\nYour previous choice repeated or avoided the failed chart path. "
+            + "Return run_pandas_sandbox only, with non-empty read-only code in args.code."
+        )
+        content = chat_with_qwen(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Repair a failed chart with one Pandas sandbox action. "
+                        "Return strict JSON only."
+                    ),
+                },
+                {"role": "user", "content": retry_prompt},
+            ],
+            config,
+            purpose="main_react_chart_fallback",
+        )
+        raw = _extract_json(content)
+        tool_name = raw.get("tool_name")
     if tool_name not in allowed:
         raise ValueError(f"Unsupported main ReAct action: {tool_name}")
+    if must_rebuild_chart_in_sandbox and tool_name != "run_pandas_sandbox":
+        raise ValueError(
+            "A failed structured chart must be rebuilt with run_pandas_sandbox"
+        )
     args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
     if tool_name == "run_pandas_sandbox":
         args["code"] = _strip_preloaded_imports(

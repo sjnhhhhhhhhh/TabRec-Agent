@@ -52,6 +52,7 @@ def test_main_agent_stream_exposes_real_langgraph_nodes():
 
     assert nodes == [
         "prepare_run",
+        "resolve_follow_up",
         "mark_retrieval_attempt",
         "retrieve_tables",
         "route_intent",
@@ -61,6 +62,7 @@ def test_main_agent_stream_exposes_real_langgraph_nodes():
         "execute_react_action",
         "verify",
         "synthesize",
+        "answer_agent",
         "mark_review_step",
         "review_output",
     ]

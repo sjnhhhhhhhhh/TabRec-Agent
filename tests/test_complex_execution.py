@@ -104,6 +104,97 @@ def test_group_filter_sort_and_top_k_are_executed_by_pandas():
     assert result["compute_result"].success is True
 
 
+def test_named_entity_percentage_growth_uses_reference_entity_as_baseline():
+    table = _table(
+        "sports",
+        [
+            {"班级名称": "x年级x班1", "班主任": "唐娜", "总积分": 29},
+            {"班级名称": "x年级x班6", "班主任": "罗瑞", "总积分": 16},
+        ],
+        ["班级名称", "班主任", "总积分"],
+    )
+    spec = QuerySpec(
+        operation="compare",
+        target_table_index=0,
+        x_column="班主任",
+        value_column="总积分",
+        aggregation="growth",
+        baseline_period="罗瑞",
+        target_period="唐娜",
+        filter_conditions=[
+            {
+                "column": "班主任",
+                "operator": "in",
+                "value": ["唐娜", "罗瑞"],
+                "match_mode": "exact_text",
+            }
+        ],
+    )
+
+    result = execute_react_action(
+        {
+            "input": InputPayload(user_query="今年运动会唐娜班比罗瑞班积分高百分之多少？"),
+            "retrieved_tables": [table],
+            "query_spec": spec,
+            "pending_action": ReActAction(tool_name="run_calculation", rationale="test"),
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert result["compute_result"].success is True
+    assert result["compute_result"].unit == "percent"
+    assert result["compute_result"].value == 0.8125
+    assert len(result["compute_result"].cited_cells) >= 2
+
+
+def test_validated_named_entity_growth_executes_before_exploration(monkeypatch):
+    import tabrec_agent.integrations.qwen_planner as qwen_planner
+
+    target = _table(
+        "sports",
+        [
+            {"班主任": "唐娜", "总积分": 29},
+            {"班主任": "罗瑞", "总积分": 16},
+        ],
+        ["班主任", "总积分"],
+    )
+    noisy_candidate = _table("noisy", [{"column_1": "x"}], ["column_1"])
+    noisy_candidate.metadata["parser_issues"] = ["ambiguous header"]
+    spec = QuerySpec(
+        operation="compare",
+        target_table_index=0,
+        target_table_indices=[0],
+        x_column="班主任",
+        value_column="总积分",
+        aggregation="growth",
+        baseline_period="罗瑞",
+        target_period="唐娜",
+        confidence=0.98,
+        planner_confidence=0.98,
+        structural_confidence=1.0,
+        validation_checks={"referenced_columns_exist": True},
+    )
+    monkeypatch.setattr(qwen_planner, "planner_available", lambda _config: True)
+
+    planned = plan_react_action(
+        {
+            "input": InputPayload(
+                user_query="今年运动会唐娜班比罗瑞班积分高百分之多少？"
+            ),
+            "config": MainAgentConfig(planner_provider="auto"),
+            "retrieved_tables": [target, noisy_candidate],
+            "query_spec": spec,
+            "tool_observations": [],
+            "route_history": [],
+            "react_step": 1,
+        }
+    )
+
+    assert planned["pending_action"].tool_name == "execute_table_plan"
+
+
 def test_dataframe_plan_calculates_accuracy_and_error_rate_over_all_rows():
     table = _table(
         "evaluation",

@@ -5,6 +5,7 @@ from .schemas import (
     ArtifactReview,
     ComputeAgentRequest,
     ComputeResult,
+    FollowUpDecision,
     ExplorationReport,
     ExplorerObservation,
     FinalAnswer,
@@ -25,6 +26,7 @@ from .schemas import (
 
 class AgentState(TypedDict, total=False):
     input: InputPayload
+    follow_up_decision: FollowUpDecision
     config: MainAgentConfig
     retrieval_hits: list[RetrievalHit]
     retrieved_table_cards: list[TableCard]

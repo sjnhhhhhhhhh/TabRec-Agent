@@ -8,6 +8,26 @@ class ConversationMessage(BaseModel):
     content: str
 
 
+class ConversationTurnContext(BaseModel):
+    question: str
+    answer_summary: str = ""
+    workbook_path: str = ""
+    sheet_name: str = ""
+    table_id: str = ""
+    operation: str = ""
+    query_spec: dict[str, Any] = Field(default_factory=dict)
+    evidence_range: list[int] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+
+
+class FollowUpDecision(BaseModel):
+    mode: Literal["continue_source", "extend_source", "new_task"] = "new_task"
+    rewritten_query: str = ""
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str = ""
+    source_context_index: int | None = None
+
+
 class InputPayload(BaseModel):
     user_query: str
     top_k: int = 3
@@ -16,18 +36,29 @@ class InputPayload(BaseModel):
     benchmark_id: str | None = None
     conversation_id: str | None = None
     conversation_history: list[ConversationMessage] = Field(default_factory=list)
+    conversation_contexts: list[ConversationTurnContext] = Field(default_factory=list)
+    resolved_user_query: str | None = None
 
     def contextual_query(self, max_messages: int = 6) -> str:
         """Return the current question with bounded history for LLM-facing nodes."""
 
         history = self.conversation_history[-max_messages:]
+        current_query = self.resolved_user_query or self.user_query
         if not history:
-            return self.user_query
+            return current_query
         lines = [
             "当前问题（只回答这一问）：" + self.user_query,
+        ]
+        if self.resolved_user_query and self.resolved_user_query != self.user_query:
+            lines.extend(
+                [
+                    "已结合会话任务记忆改写为：" + self.resolved_user_query,
+                ]
+            )
+        lines.extend([
             "",
             "同一会话的历史，仅用于理解指代、省略条件和追问：",
-        ]
+        ])
         for message in history:
             label = "用户" if message.role == "user" else "助手"
             lines.append(f"{label}：{message.content}")
@@ -41,6 +72,7 @@ class MainAgentConfig(BaseModel):
     compute_max_steps: int = 6
     planner_provider: Literal["auto", "dashscope", "rule"] = "auto"
     planner_model: str = "qwen-plus"
+    follow_up_router_model: str = "qwen-turbo"
     planner_timeout_seconds: int = 35
     planner_max_retries: int = 1
     graph_recursion_limit: int = Field(default=80, ge=10, le=1000)

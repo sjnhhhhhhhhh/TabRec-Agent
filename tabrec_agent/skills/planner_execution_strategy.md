@@ -78,6 +78,12 @@ Do not choose the sandbox merely because the question:
   `pandas_sandbox`; this is a keyed join, not a row union.
 - Compare two existing value columns in every row and select matching entities:
   `structured` using derive, filter, and select.
+- Compare one metric between two named rows, such as "A is what percent higher
+  than B": `structured` using one `in` filter on the entity column, that entity
+  column as `x_column`, the requested metric as `value_column`,
+  `aggregation=growth`, B as `baseline_period`, and A as `target_period`. The
+  legacy period fields are comparison anchors here; they are not limited to
+  calendar periods.
 
 ## Sandbox Contract
 

@@ -20,6 +20,7 @@ def review_output(state: AgentState) -> dict:
     deterministic_result = (
         _is_deterministic_numeric_total(state)
         or _is_deterministic_period_comparison(state)
+        or _is_deterministic_sandbox_chart(state)
     )
     if (
         not issues
@@ -84,6 +85,8 @@ def prepare_output_repair(state: AgentState) -> dict:
     """Clear only execution artifacts so the planner can repair the failed output."""
 
     review = state["artifact_review"]
+    spec = state.get("query_spec")
+    preserve_visual_context = bool(spec and spec.operation == "visualize")
     preserved_observations = [
         item
         for item in state.get("tool_observations", [])
@@ -97,6 +100,21 @@ def prepare_output_repair(state: AgentState) -> dict:
             "visual_inspect",
             "profile_table",
         }
+        or (
+            preserve_visual_context
+            and (
+                (
+                    item.tool_name
+                    in {
+                        "execute_table_plan",
+                        "run_calculation",
+                        "run_pandas_sandbox",
+                    }
+                    and item.success
+                )
+                or (item.tool_name == "generate_chart" and not item.success)
+            )
+        )
     ]
     return {
         "repair_feedback": review.reason,
@@ -252,6 +270,7 @@ def _review_chart(
         column
         for column in (table.columns if table else [])
         if len(_normalize(_leaf_column(column))) >= 2
+        and not _generic_column(_leaf_column(column))
         and _leaf_column(column) not in generic_leaves
         and _normalize(_leaf_column(column)) in query
     ]
@@ -462,6 +481,7 @@ def _is_deterministic_period_comparison(state: AgentState) -> bool:
             "增长率",
             "增幅",
             "百分比",
+            "百分之",
         )
     )
     ratio_requested = any(
@@ -482,6 +502,35 @@ def _is_deterministic_period_comparison(state: AgentState) -> bool:
         and data.get("rows_used", 0) >= 2
         and len(result_rows) >= 2
         and len(result.cited_cells) >= 2
+    )
+
+
+def _is_deterministic_sandbox_chart(state: AgentState) -> bool:
+    spec = state.get("query_spec")
+    if not spec or spec.operation != "visualize":
+        return False
+    observation = _latest_execution_observation(state)
+    if (
+        observation is None
+        or observation.tool_name != "generate_chart"
+        or not observation.success
+        or observation.data.get("source") != "pandas_sandbox"
+    ):
+        return False
+    data = observation.data
+    rows = data.get("rows") or []
+    x_column = str(data.get("x_column") or "")
+    y_column = str(data.get("y_column") or "")
+    generic = {"x", "y", "category", "categories", "value", "values"}
+    return bool(
+        rows
+        and x_column
+        and y_column
+        and x_column != y_column
+        and x_column.lower() not in generic
+        and y_column.lower() not in generic
+        and all(x_column in row and y_column in row for row in rows)
+        and any(_as_number(row.get(y_column)) is not None for row in rows)
     )
 
 

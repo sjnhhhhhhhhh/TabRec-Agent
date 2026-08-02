@@ -18,7 +18,24 @@ COLORS = [
 ]
 
 
+def chart_data_is_renderable(chart: dict[str, Any]) -> bool:
+    rows = chart.get("rows") or []
+    x_column = chart.get("x_column")
+    y_column = chart.get("y_column")
+    if not rows or not x_column or not y_column or x_column == y_column:
+        return False
+    for row in rows:
+        label = str(row.get(x_column, "")).strip()
+        if label.lower() in {"合计", "总计", "total", "sum"}:
+            continue
+        if label and _as_number(row.get(y_column)) is not None:
+            return True
+    return False
+
+
 def render_chart_html(chart: dict[str, Any]) -> str | None:
+    if not chart_data_is_renderable(chart):
+        return None
     rows = chart.get("rows") or []
     x_column = chart.get("x_column")
     y_column = chart.get("y_column")

@@ -302,10 +302,12 @@ button {
 }
 
 .workspace {
-  display: block;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
   min-height: 0;
   overflow: hidden;
   flex: 1;
+  gap: 14px;
 }
 
 .chat-column,
@@ -319,7 +321,7 @@ button {
 
 .chat-column {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto;
   min-height: 0;
   height: 100%;
 }
@@ -465,6 +467,16 @@ button {
 .message-artifacts .performance-card,
 .message-artifacts .artifact-card:has(> .citation-list) {
   background: rgba(248, 251, 255, 0.72);
+}
+
+.message-results {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+
+.message-results .artifact-card {
+  margin: 0;
 }
 
 .message-meta {

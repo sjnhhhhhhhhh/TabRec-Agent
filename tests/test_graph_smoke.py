@@ -26,6 +26,7 @@ def test_mock_graph_runs_end_to_end():
     assert result["artifact_review"].passed is True
     assert result["route_history"] == [
         "prepare_run",
+        "follow_up:new_task",
         "retrieve_tables_attempt_1",
         "route_intent:calculate",
         "react_step_1",
@@ -41,6 +42,18 @@ def test_project_quantity_extrema_is_not_misread_as_table_purpose():
     )
 
     assert result["task_route"].operation == "calculate"
+
+
+def test_named_entity_percentage_difference_routes_to_compare():
+    result = route_intent(
+        {
+            "input": InputPayload(
+                user_query="今年运动会唐娜班比罗瑞班积分高百分之多少？"
+            )
+        }
+    )
+
+    assert result["task_route"].operation == "compare"
 
 
 def test_visualize_graph_uses_chart_action():

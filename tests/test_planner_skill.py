@@ -44,6 +44,31 @@ def test_planner_prompt_embeds_execution_strategy_skill():
     assert 'execution_strategy="pandas_sandbox"' in prompt
 
 
+def test_planner_prompt_explains_named_entity_growth_anchors():
+    prompt = _build_prompt(
+        "唐娜班比罗瑞班积分高百分之多少？",
+        [
+            TableIR(
+                table_id="sports:Sheet1",
+                workbook_id="sports.xlsx",
+                sheet_id="Sheet1",
+                sheet_name="Sheet1",
+                cell_range="A1:C3",
+                columns=["班级", "班主任", "总积分"],
+                rows=[{"班级": "1班", "班主任": "唐娜", "总积分": 29}],
+            )
+        ],
+        [],
+        operation_hint="compare",
+        observations=[],
+        repair_feedback="",
+    )
+
+    assert "A比B高百分之多少" in prompt
+    assert "baseline_period=B" in prompt
+    assert "target_period=A" in prompt
+
+
 def test_redundant_preloaded_imports_are_removed_without_allowing_other_imports():
     code = _strip_preloaded_imports(
         "import pandas as pd\nimport numpy as np\nimport os\nresult = df.head(1)"

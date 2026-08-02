@@ -85,6 +85,36 @@ def test_output_repair_preserves_raw_workbook_observations():
     assert repaired["tool_observations"] == [raw]
 
 
+def test_chart_repair_preserves_computed_data_and_failed_chart_context():
+    calculation = ToolObservation(
+        tool_name="run_calculation",
+        success=True,
+        message="computed",
+        data={"result_rows": [{"月份": 1, "营业利润": 100}]},
+    )
+    failed_chart = ToolObservation(
+        tool_name="generate_chart",
+        success=False,
+        message="invalid axes",
+        data={"x_column": "2022", "y_column": "营业利润及比例分析"},
+    )
+    repaired = prepare_output_repair(
+        {
+            "query_spec": QuerySpec(operation="visualize"),
+            "artifact_review": ArtifactReview(
+                passed=False,
+                reason="chart failed",
+                issues=["chart failed"],
+                repair_target="chart",
+            ),
+            "tool_observations": [calculation, failed_chart],
+            "route_history": [],
+        }
+    )
+
+    assert repaired["tool_observations"] == [calculation, failed_chart]
+
+
 def test_output_review_trusts_deterministic_total_without_llm_override(monkeypatch):
     monkeypatch.setattr(
         "tabrec_agent.nodes.output_review._llm_review",
@@ -183,6 +213,59 @@ def test_output_review_trusts_verified_period_difference_without_llm_override(
                         "result_rows": [
                             {"Date": "2022/1/1", "ExpenditureAmount": 1100},
                             {"Date": "2023/1/1", "ExpenditureAmount": 1510.61},
+                        ],
+                    },
+                )
+            ],
+            "review_step": 1,
+        }
+    )
+
+    assert result["artifact_review"].passed is True
+
+
+def test_output_review_trusts_named_entity_percentage_growth(monkeypatch):
+    monkeypatch.setattr(
+        "tabrec_agent.nodes.output_review._llm_review",
+        lambda _state: (_ for _ in ()).throw(AssertionError("must not call LLM")),
+    )
+    result = review_output(
+        {
+            "input": InputPayload(
+                user_query="今年运动会唐娜班比罗瑞班积分高百分之多少？",
+                index_name="benchmark",
+            ),
+            "config": MainAgentConfig(enable_llm_review=True),
+            "retrieval_hits": [object()],
+            "query_spec": QuerySpec(
+                operation="compare",
+                x_column="班主任",
+                value_column="总积分",
+                aggregation="growth",
+                baseline_period="罗瑞",
+                target_period="唐娜",
+            ),
+            "compute_result": ComputeResult(
+                value=0.8125,
+                unit="percent",
+                success=True,
+                cited_cells=[
+                    CellCitation(table_id="sports", row=5, column="总积分", value=16),
+                    CellCitation(table_id="sports", row=10, column="总积分", value=29),
+                ],
+            ),
+            "final_answer": FinalAnswer(answer="唐娜班比罗瑞班高81.25%。", confidence=0.95),
+            "tool_observations": [
+                ToolObservation(
+                    tool_name="run_calculation",
+                    success=True,
+                    message="growth(总积分) = 0.8125",
+                    data={
+                        "operation": "growth",
+                        "rows_used": 2,
+                        "result_rows": [
+                            {"班主任": "罗瑞", "总积分": 16},
+                            {"班主任": "唐娜", "总积分": 29},
                         ],
                     },
                 )
@@ -350,5 +433,58 @@ def test_output_review_accepts_percentage_column_for_amount_share_question():
         ],
         "review_step": 1,
     }
+
+    assert review_output(state)["artifact_review"].passed is True
+
+
+def test_output_review_does_not_treat_year_value_as_required_chart_axis(monkeypatch):
+    table = TableIR(
+        table_id="profit",
+        workbook_id="profit.xlsx",
+        sheet_id="data",
+        sheet_name="data",
+        cell_range="A1:C3",
+        columns=["2022", "营业利润及比例分析", "营业收入"],
+        rows=[{"2022": 1, "营业利润及比例分析": 100, "营业收入": 500}],
+    )
+    state = {
+        "input": InputPayload(
+            user_query="画出2022年上半年每月营业利润占比饼图",
+        ),
+        "config": MainAgentConfig(enable_llm_review=True),
+        "retrieval_hits": [object()],
+        "retrieved_tables": [table],
+        "query_spec": QuerySpec(operation="visualize", chart_type="pie"),
+        "compute_result": ComputeResult(value="chart", success=True),
+        "final_answer": FinalAnswer(answer="已生成饼图。", confidence=0.9),
+        "tool_observations": [
+            ToolObservation(
+                tool_name="generate_chart",
+                success=True,
+                message="chart",
+                data={
+                    "chart_type": "pie",
+                    "x_column": "月份",
+                    "y_column": "占比(%)",
+                    "x_axis_label": "月份",
+                    "y_axis_label": "占比(%)",
+                    "title": "2022年上半年每月营业利润占比",
+                    "source": "pandas_sandbox",
+                    "rows": [
+                        {"月份": 1, "占比(%)": 25.0},
+                        {"月份": 2, "占比(%)": 75.0},
+                    ],
+                },
+            )
+        ],
+        "review_step": 1,
+    }
+
+    monkeypatch.setattr(
+        "tabrec_agent.nodes.output_review._llm_review",
+        lambda _state: (_ for _ in ()).throw(
+            AssertionError("deterministic sandbox chart should skip LLM review")
+        ),
+    )
 
     assert review_output(state)["artifact_review"].passed is True

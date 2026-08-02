@@ -150,6 +150,7 @@ def _merge_performance(
 def phase_for_node(node_name: str) -> str:
     if node_name in {
         "prepare_run",
+        "resolve_follow_up",
         "mark_retrieval_attempt",
         "retrieve_tables",
         "resolve_retrieval_ambiguity",

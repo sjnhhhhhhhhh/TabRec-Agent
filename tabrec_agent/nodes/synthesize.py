@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from tabrec_agent.schemas import AgentError, FinalAnswer
+from tabrec_agent.schemas import FinalAnswer
 from tabrec_agent.state import AgentState
 
 
@@ -41,30 +40,6 @@ def synthesize(state: AgentState) -> dict:
         }
 
     deterministic_answer = _deterministic_answer(state)
-    answer = deterministic_answer
-    errors = state.get("errors", [])
-    config = state.get("config")
-    is_mock = state["input"].index_name.startswith("mock")
-
-    use_deterministic_total = _has_deterministic_numeric_total(state)
-    if (
-        config
-        and config.enable_llm_synthesis
-        and not is_mock
-        and not use_deterministic_total
-    ):
-        try:
-            answer = _llm_answer(state, deterministic_answer)
-        except Exception as error:  # noqa: BLE001
-            errors = [
-                *errors,
-                AgentError(
-                    node="answer_synthesizer",
-                    message=str(error),
-                    detail={"fallback": "deterministic_answer"},
-                ),
-            ]
-
     warnings = []
     confidence = 0.9
     if verification is not None and not verification.passed:
@@ -73,12 +48,12 @@ def synthesize(state: AgentState) -> dict:
 
     return {
         "final_answer": FinalAnswer(
-            answer=answer,
+            answer=deterministic_answer,
             confidence=confidence,
             citations=result.cited_cells,
             warnings=warnings,
         ),
-        "errors": errors,
+        "errors": state.get("errors", []),
     }
 
 
@@ -190,13 +165,9 @@ def _deterministic_answer(state: AgentState) -> str:
         return str(result.value or "已完成表格摘要。")
     if operation == "analyze":
         if data.get("method") == "type_aware_relationship_analysis":
-            conclusions = [
-                str(item.get("conclusion"))
-                for item in data.get("analyses", [])
-                if item.get("conclusion")
-            ]
-            if conclusions:
-                return "\n".join(f"- {item}" for item in conclusions)
+            relationship_answer = _relationship_analysis_answer(data)
+            if relationship_answer:
+                return relationship_answer
         return str(result.value or "已完成表格分析。")
     return str(result.value or "已完成分析。")
 
@@ -211,70 +182,6 @@ def _rows_answer(rows: list[dict[str, Any]], instruction: str) -> str:
         content = "，".join(f"{key}：{value}" for key, value in row.items())
         lines.append(f"{index}. {content}")
     return "\n".join(lines)
-
-
-def _llm_answer(state: AgentState, deterministic_answer: str) -> str:
-    from tabrec_agent.integrations.qwen_planner import (
-        chat_with_qwen,
-        planner_available,
-    )
-
-    config = state["config"]
-    if not planner_available(config):
-        return deterministic_answer
-
-    observation = _latest_execution_observation(state)
-    payload = {
-        "question": state["input"].contextual_query(),
-        "query_spec": state["query_spec"].model_dump()
-        if state.get("query_spec")
-        else None,
-        "deterministic_answer": deterministic_answer,
-        "execution": _truncate_payload(
-            _execution_view(observation.data if observation else {})
-        ),
-        "citations": [
-            item.model_dump()
-            for item in state["compute_result"].cited_cells[:20]
-        ],
-        "review_feedback": state.get("repair_feedback", ""),
-    }
-    prompt = """The spreadsheet backend already executed a deterministic plan.
-Answer the user's question directly using ONLY the execution payload.
-
-Rules:
-1. Do not invent values or columns.
-2. Start with the actual answer, not process narration such as "found N rows".
-3. Preserve requested ranking, conditions and number of results.
-4. For charts, state what the chart shows and the actual x/y semantics.
-5. If the evidence conflicts with the question premise, point out the conflict.
-6. Return concise Chinese Markdown, with no JSON and no implementation metadata.
-7. For statistical analysis, report the method, statistic or correlation,
-   p-value when available, conclusion, assumptions and sample-size warnings.
-8. For open table analysis, explain business purpose and key findings instead
-   of merely listing row counts, column names or sample rows.
-9. For cross-worksheet results, preserve the source worksheet for every answer.
-
-Payload:
-""" + json.dumps(payload, ensure_ascii=False, default=str, indent=2)
-    text = chat_with_qwen(
-        [
-            {
-                "role": "system",
-                "content": "You produce concise evidence-grounded spreadsheet answers.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-        config,
-        purpose="answer_synthesis",
-    ).strip()
-    return _normalize_markdown_answer(text) or deterministic_answer
-
-
-def _normalize_markdown_answer(text: str) -> str:
-    """Convert escaped line separators occasionally emitted by chat models."""
-
-    return text.replace("\\r\\n", "\n").replace("\\n", "\n")
 
 
 def _question_requests_numeric_total(query: str) -> bool:
@@ -297,6 +204,166 @@ def _has_deterministic_numeric_total(state: AgentState) -> bool:
     if len(columns) != 1 or len(rows) <= 1:
         return False
     return all(_as_number(row.get(columns[0])) is not None for row in rows)
+
+
+def _has_deterministic_relationship_analysis(state: AgentState) -> bool:
+    spec = state.get("query_spec")
+    if not spec or spec.operation != "analyze":
+        return False
+    observation = _latest_execution_observation(state)
+    if not observation:
+        return False
+    data = observation.data
+    return (
+        data.get("method") == "type_aware_relationship_analysis"
+        and bool(data.get("analyses"))
+    )
+
+
+def _relationship_analysis_answer(data: dict[str, Any]) -> str:
+    analyses = [
+        item
+        for item in data.get("analyses", [])
+        if isinstance(item, dict)
+    ]
+    if not analyses:
+        return ""
+
+    sections = [
+        section
+        for item in analyses
+        if (section := _relationship_result_section(item))
+    ]
+    warnings = [str(item) for item in data.get("warnings", []) if item]
+    if warnings:
+        cleaned = [item.rstrip("。；; ") for item in dict.fromkeys(warnings)]
+        sections.append("**数据限制：** " + "；".join(cleaned) + "。")
+    return "\n\n".join(sections)
+
+
+def _relationship_result_section(analysis: dict[str, Any]) -> str:
+    columns = [str(item) for item in analysis.get("columns", [])]
+    left = columns[0] if columns else "字段一"
+    right = columns[1] if len(columns) > 1 else "字段二"
+    method = analysis.get("method")
+    status = analysis.get("status")
+    if status != "completed":
+        conclusion = str(analysis.get("conclusion") or "当前数据不足以完成分析。")
+        return f"**结论：** {left}与{right}暂时无法可靠判断关系。\n\n{conclusion}"
+
+    if method == "correlation":
+        pearson = _as_number(analysis.get("pearson_r"))
+        p_value = _as_number(analysis.get("pearson_p_value"))
+        spearman = _as_number(analysis.get("spearman_rho"))
+        sample_size = analysis.get("sample_size")
+        if pearson is None:
+            return str(analysis.get("conclusion") or "")
+
+        direction = "正" if pearson > 0 else "负" if pearson < 0 else ""
+        strength = _correlation_strength(abs(pearson))
+        trend = (
+            f"{left}较大时，{right}通常也较高"
+            if pearson > 0
+            else f"{left}较大时，{right}通常较低"
+            if pearson < 0
+            else f"{left}的变化与{right}没有明显的线性同向或反向趋势"
+        )
+        conclusion = (
+            f"**结论：** 在当前样本中，**{left}**与**{right}**呈"
+            f"**{strength}{direction}相关**。也就是说，{trend}；"
+            "但这是总体趋势，并非每条记录都必然如此。"
+        )
+        evidence = [
+            f"Pearson 相关系数 r = {_format_statistic(pearson)}，"
+            f"数值越接近 {'1' if pearson >= 0 else '-1'}，"
+            f"表示两者的{direction or ''}线性关系越明显"
+        ]
+        if p_value is not None:
+            alpha = _as_number(analysis.get("significance_level"))
+            if alpha is None:
+                alpha = 0.05
+            significance = (
+                "达到统计显著"
+                if p_value < alpha
+                else "未达到统计显著"
+            )
+            evidence.append(
+                f"p = {_format_statistic(p_value)}，"
+                f"以 {alpha:g} 为阈值，{significance}"
+            )
+        if spearman is not None:
+            evidence.append(
+                f"Spearman 等级相关系数 rho = {_format_statistic(spearman)}，"
+                "用于辅助判断整体排序趋势"
+            )
+        if sample_size is not None:
+            evidence.append(f"有效配对样本量 n = {sample_size}")
+        evidence_text = "**统计依据：**\n" + "\n".join(
+            f"- {item}；" for item in evidence
+        )
+        limits = (
+            "**解释边界：** 相关性说明两项指标在当前数据中共同变化，"
+            "但不能单凭相关系数证明因果关系；个别项目仍可能偏离总体趋势，"
+            "其他项目特征也可能同时影响结果。"
+        )
+        return "\n\n".join((conclusion, evidence_text, limits))
+
+    if method == "chi_square":
+        p_value = _as_number(analysis.get("p_value"))
+        statistic = _as_number(analysis.get("chi_square"))
+        cramers_v = _as_number(analysis.get("cramers_v"))
+        sample_size = analysis.get("sample_size")
+        evidence = []
+        if statistic is not None:
+            evidence.append(f"卡方统计量 = {_format_statistic(statistic)}")
+        if p_value is not None:
+            evidence.append(f"p = {_format_statistic(p_value)}")
+        if cramers_v is not None:
+            evidence.append(f"Cramer's V = {_format_statistic(cramers_v)}")
+        if sample_size is not None:
+            evidence.append(f"样本量 n = {sample_size}")
+        return (
+            f"**结论：** {analysis.get('conclusion')}\n\n"
+            "**统计依据：** " + "；".join(evidence) + "。\n\n"
+            "**解释边界：** 卡方检验反映类别之间是否有关联，不能直接证明因果关系。"
+        )
+
+    if method == "kruskal_wallis":
+        statistic = _as_number(analysis.get("statistic"))
+        p_value = _as_number(analysis.get("p_value"))
+        sample_size = analysis.get("sample_size")
+        evidence = []
+        if statistic is not None:
+            evidence.append(f"Kruskal-Wallis H = {_format_statistic(statistic)}")
+        if p_value is not None:
+            evidence.append(f"p = {_format_statistic(p_value)}")
+        if sample_size is not None:
+            evidence.append(f"样本量 n = {sample_size}")
+        return (
+            f"**结论：** {analysis.get('conclusion')}\n\n"
+            "**统计依据：** " + "；".join(evidence) + "。\n\n"
+            "**解释边界：** 该检验说明不同组的分布是否存在差异，"
+            "仍需结合各组统计值判断差异方向。"
+        )
+
+    return str(analysis.get("conclusion") or "")
+
+
+def _correlation_strength(value: float) -> str:
+    if value >= 0.8:
+        return "强"
+    if value >= 0.5:
+        return "中等"
+    if value >= 0.3:
+        return "弱"
+    return "很弱"
+
+
+def _format_statistic(value: float) -> str:
+    absolute = abs(value)
+    if absolute and absolute < 0.0001:
+        return f"{value:.2e}"
+    return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
 def _as_number(value: Any) -> float | None:
@@ -327,24 +394,6 @@ def _latest_execution_observation(state: AgentState) -> Any | None:
         ),
         None,
     )
-
-
-def _truncate_payload(value: Any, limit: int = 7000) -> Any:
-    text = json.dumps(value, ensure_ascii=False, default=str)
-    if len(text) <= limit:
-        return value
-    return {"truncated": True, "preview": text[:limit]}
-
-
-def _execution_view(data: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        return {}
-    view = dict(data)
-    full_rows = view.get("matched_rows_full")
-    if isinstance(full_rows, list) and len(full_rows) > 12:
-        view["matched_rows_full"] = full_rows[:12]
-        view["matched_rows_full_truncated"] = len(full_rows) - 12
-    return view
 
 
 def _format_value(value: float | str | None, unit: str | None) -> str:

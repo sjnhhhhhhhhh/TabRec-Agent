@@ -182,7 +182,7 @@ def assess_query_spec(
                 check(
                     "periods_present",
                     bool(spec.baseline_period and spec.target_period),
-                    "跨期计算缺少基期或目标期。",
+                    "增长、差值或比率计算缺少基准对象或目标对象。",
                     critical=True,
                 )
     elif operation == "visualize":
@@ -259,7 +259,7 @@ def assess_query_spec(
             check(
                 "comparison_periods_present",
                 bool(spec.baseline_period and spec.target_period),
-                "跨期比较缺少基期或目标期。",
+                "增长、差值或比率比较缺少基准对象或目标对象。",
                 critical=True,
             )
     elif operation == "summarize":

@@ -23,6 +23,8 @@ const els = {
   stream: document.querySelector("#messageStream"),
   empty: document.querySelector("#emptyState"),
   conversationList: document.querySelector("#conversationList"),
+  artifactStack: document.querySelector("#artifactStack"),
+  clearInspector: document.querySelector("#clearInspectorButton"),
   newChat: document.querySelector("#newChatButton"),
   homeButton: document.querySelector("#homeButton"),
   knowledgeButton: document.querySelector("#knowledgeButton"),
@@ -229,39 +231,40 @@ function resetProgress() {
 }
 
 function clearArtifacts() {
+  if (els.artifactStack) {
+    els.artifactStack.innerHTML = `
+      <div class="hint-card">
+        <strong>等待一次提问</strong>
+        <p>右侧会展示召回候选、证据行、引用位置和执行信息。</p>
+      </div>
+    `;
+  }
   resetProgress();
 }
 
 function renderArtifacts(artifacts, contentNode) {
-  if (!contentNode) return;
-  const bubble = contentNode.closest(".bubble");
-  if (!bubble) return;
-  bubble.querySelector(".message-artifacts")?.remove();
-  if (!artifacts.length) return;
-
-  const target = document.createElement("div");
-  target.className = "message-artifacts";
-  bubble.appendChild(target);
-
-  const artifactOrder = {
-    chart: 0,
-    evidence_table: 1,
-    citations: 2,
-    retrieval: 3,
-    performance: 4,
-  };
-  [...artifacts]
-    .sort(
-      (left, right) =>
-        (artifactOrder[left.type] ?? 99) - (artifactOrder[right.type] ?? 99),
-    )
-    .forEach((artifact) => {
-    if (artifact.type === "performance") renderPerformance(artifact, target);
-    if (artifact.type === "retrieval") renderRetrievalCard(artifact, target);
-    if (artifact.type === "evidence_table") renderEvidenceTable(artifact, target);
-    if (artifact.type === "chart") renderChart(artifact, target);
-    if (artifact.type === "citations") renderCitations(artifact, target);
+  if (els.artifactStack) {
+    els.artifactStack.innerHTML = "";
+    const provenance = artifacts.filter((artifact) => artifact.type !== "chart");
+    provenance.forEach((artifact) => {
+      if (artifact.type === "performance") renderPerformance(artifact, els.artifactStack);
+      if (artifact.type === "retrieval") renderRetrievalCard(artifact, els.artifactStack);
+      if (artifact.type === "evidence_table") renderEvidenceTable(artifact, els.artifactStack);
+      if (artifact.type === "citations") renderCitations(artifact, els.artifactStack);
     });
+    if (!provenance.length) clearArtifacts();
+  }
+
+  const bubble = contentNode?.closest(".bubble");
+  if (!bubble) return;
+  bubble.querySelector(".message-results")?.remove();
+  const charts = artifacts.filter((artifact) => artifact.type === "chart");
+  if (!charts.length) return;
+  const target = document.createElement("div");
+  target.className = "message-results";
+  charts.forEach((artifact) => renderChart(artifact, target));
+  bubble.appendChild(target);
+  els.stream.scrollTop = els.stream.scrollHeight;
 }
 
 function renderPerformance(artifact, target) {
@@ -471,6 +474,7 @@ function questionRequestBody(question, continuation, conversation) {
     mode: state.mode,
     conversation_id: conversation?.id || null,
     history: conversation?.history || [],
+    turn_contexts: conversation?.contexts || [],
   };
 }
 
@@ -505,6 +509,7 @@ async function* sendQuestionViaApi(question, continuation = null, conversation =
     yield { type: "delta", text: chunk };
   }
 
+  yield { type: "turn_context", context: data.turn_context || null };
   yield { type: "artifacts", artifacts };
   yield { type: "done" };
 }
@@ -584,6 +589,7 @@ function normalizeBackendEvent(event) {
     const data = event.data || {};
     return [
       { type: "delta", text: buildAnswerMarkdown(data) },
+      { type: "turn_context", context: data.turn_context || null },
       { type: "artifacts", artifacts: buildArtifacts(data) },
     ];
   }
@@ -861,10 +867,12 @@ async function handleQuestion(question) {
   let cursor = streamMessage.cursor;
   let answer = "";
   let artifacts = [];
+  let turnContext = null;
   let continuation = null;
   const conversation = {
     id: state.activeConversationId,
     history: activeConversationHistory(),
+    contexts: activeConversationContexts(),
   };
 
   try {
@@ -884,6 +892,9 @@ async function handleQuestion(question) {
         if (event.type === "artifacts") {
           artifacts = event.artifacts;
           renderArtifacts(artifacts, content);
+        }
+        if (event.type === "turn_context") {
+          turnContext = event.context;
         }
         if (event.type === "clarification") {
           clarification = event;
@@ -921,7 +932,7 @@ async function handleQuestion(question) {
     cursor.remove();
     state.isStreaming = false;
     els.submit.disabled = false;
-    saveConversation(question, answer, artifacts);
+    saveConversation(question, answer, artifacts, turnContext);
     els.input.focus();
   }
 }
@@ -994,13 +1005,14 @@ function renderTableDisambiguation(content, clarification) {
   });
 }
 
-function saveConversation(question, answer, artifacts) {
+function saveConversation(question, answer, artifacts, context = null) {
   const now = new Date();
   const turn = {
     id: makeId("turn"),
     question,
     answer,
     artifacts,
+    context,
     createdDate: now.toISOString(),
   };
   const existingIndex = state.conversations.findIndex(
@@ -1052,6 +1064,17 @@ function activeConversationHistory() {
       { role: "assistant", content: turn.answer },
     ])
     .slice(-8);
+}
+
+function activeConversationContexts() {
+  const conversation = state.conversations.find(
+    (item) => item.id === state.activeConversationId,
+  );
+  if (!conversation) return [];
+  return conversation.turns
+    .map((turn) => turn.context)
+    .filter((context) => context && context.workbook_path)
+    .slice(-3);
 }
 
 function autosizeInput() {
@@ -1187,7 +1210,7 @@ function showView(view) {
   els.knowledgeTopButton.classList.toggle("active", knowledge);
   const headings = {
     home: ["Workspace Overview", "组织 Excel 知识库工作台"],
-    chat: ["Table Retrieval + Agent Analysis", "面向企业 Excel 知识库的问答、计算与可视化"],
+    chat: ["Table Retrieval + Agent Analysis", "牛马知识库，你的专属excel处理助手"],
     knowledge: ["Knowledge Base Ingestion", "Excel 知识库入库与索引状态"],
   };
   [els.topbarEyebrow.textContent, els.topbarTitle.textContent] = headings[view] || headings.home;
@@ -1619,6 +1642,7 @@ els.quickUpload.addEventListener("click", () => showView("knowledge"));
 els.loginDemo.addEventListener("click", () => showDemoToast("Demo 暂未接入组织账号登录。"));
 els.supportDemo.addEventListener("click", () => showDemoToast("谢谢支持，结题以后请给小马加鸡腿。"));
 els.refreshKnowledge.addEventListener("click", loadKnowledgeStatus);
+els.clearInspector?.addEventListener("click", clearArtifacts);
 
 els.languageOptions.forEach((button) => {
   button.addEventListener("click", () => {

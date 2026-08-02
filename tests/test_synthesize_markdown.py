@@ -1,4 +1,4 @@
-from tabrec_agent.nodes.synthesize import _normalize_markdown_answer
+from tabrec_agent.nodes.answer_agent import _normalize_markdown_answer
 
 
 def test_normalize_markdown_answer_converts_escaped_newlines():

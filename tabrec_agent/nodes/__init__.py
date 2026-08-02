@@ -1,3 +1,4 @@
+from .answer_agent import answer_agent
 from .build_rag_context import build_rag_context
 from .call_compute_agent import call_compute_agent
 from .direct_compute import direct_compute
@@ -13,11 +14,13 @@ from .react_loop import execute_react_action, plan_react_action
 from .output_review import prepare_answer_repair, prepare_output_repair, review_output
 from .retrieve_tables import retrieve_tables
 from .resolve_retrieval_ambiguity import resolve_retrieval_ambiguity
+from .resolve_follow_up import resolve_follow_up
 from .route_intent import route_intent
 from .synthesize import synthesize
 from .verify import verify
 
 __all__ = [
+    "answer_agent",
     "build_rag_context",
     "call_compute_agent",
     "direct_compute",
@@ -34,6 +37,7 @@ __all__ = [
     "prepare_output_repair",
     "retrieve_tables",
     "resolve_retrieval_ambiguity",
+    "resolve_follow_up",
     "route_intent",
     "synthesize",
     "verify",

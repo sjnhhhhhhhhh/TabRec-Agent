@@ -5,6 +5,7 @@ from tabrec_agent.analysis_tools import (
 )
 from tabrec_agent.main_agent import MainAgent
 from tabrec_agent.nodes.react_loop import _infer_analysis_columns
+from tabrec_agent.nodes.synthesize import _relationship_analysis_answer
 from tabrec_agent.schemas import InputPayload, MainAgentConfig, TableIR
 
 
@@ -39,6 +40,33 @@ def test_numeric_relationship_reports_correlation_and_significance():
     assert analysis["method"] == "correlation"
     assert analysis["pearson_r"] == 1.0
     assert analysis["significant"] is True
+
+
+def test_relationship_answer_explains_evidence_and_limits():
+    answer = _relationship_analysis_answer(
+        {
+            "method": "type_aware_relationship_analysis",
+            "analyses": [
+                {
+                    "columns": ["建筑面积", "造价"],
+                    "method": "correlation",
+                    "sample_size": 27,
+                    "status": "completed",
+                    "pearson_r": 0.9264,
+                    "pearson_p_value": 0.000001,
+                    "spearman_rho": 0.8812,
+                    "significant": True,
+                    "conclusion": "Pearson r=0.9264，呈强正相关，达到统计显著。",
+                }
+            ],
+            "warnings": [],
+        }
+    )
+
+    assert "建筑面积较大时，造价通常也较高" in answer
+    assert "Pearson 相关系数 r = 0.9264" in answer
+    assert "有效配对样本量 n = 27" in answer
+    assert "不能单凭相关系数证明因果关系" in answer
 
 
 def test_relationship_target_avoids_unrequested_predictor_pairs():

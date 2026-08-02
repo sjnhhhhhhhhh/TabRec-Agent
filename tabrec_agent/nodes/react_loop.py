@@ -95,6 +95,16 @@ def plan_react_action(state: AgentState) -> dict:
         updates.update(_mark_exploration_report_applied(state, report))
     elif source_action is not None:
         action = source_action
+    elif _should_generate_chart_from_existing_result(state, spec):
+        target_index = _safe_table_index(spec.target_table_index, state)
+        action = ReActAction(
+            tool_name="generate_chart",
+            rationale=(
+                "The visualization task has computed data but no renderable chart "
+                "artifact yet. Generate the required chart before finishing."
+            ),
+            args={"table_index": target_index},
+        )
     elif use_main_controller:
         action, controller_error = _choose_main_agent_action(decision_state, spec)
         if controller_error:
@@ -172,6 +182,33 @@ def plan_react_action(state: AgentState) -> dict:
     return _planned_action(state, action, updates)
 
 
+def _should_generate_chart_from_existing_result(
+    state: AgentState,
+    spec: QuerySpec,
+) -> bool:
+    if spec.operation != "visualize":
+        return False
+    observations = state.get("tool_observations", [])
+    last_data_index = max(
+        (
+            index
+            for index, item in enumerate(observations)
+            if item.success
+            and item.tool_name
+            in {"execute_table_plan", "run_calculation", "run_pandas_sandbox"}
+        ),
+        default=-1,
+    )
+    if last_data_index < 0:
+        return False
+    chart_observations = [
+        item
+        for item in observations[last_data_index + 1 :]
+        if item.tool_name == "generate_chart"
+    ]
+    return not chart_observations
+
+
 def _should_use_main_agent_controller(
     state: AgentState,
     spec: QuerySpec,
@@ -203,16 +240,41 @@ def _should_use_main_agent_controller(
         and not item.success
         for item in observations[-4:]
     )
+    threshold = config.exploration_confidence_threshold
+    validated_fast_path = bool(
+        spec.execution_strategy == "structured"
+        and spec.operation != "clarify"
+        and spec.confidence >= threshold
+        and spec.structural_confidence >= threshold
+        and spec.validation_checks
+        and all(spec.validation_checks.values())
+    )
+    if (
+        validated_fast_path
+        and not state.get("repair_feedback")
+        and not execution_failed
+    ):
+        # Execute a complete deterministic plan first. If execution fails, the
+        # next ReAct step can still inspect the workbook and repair the plan.
+        return False
+
     raw_observation_exists = any(
         item.tool_name in INLINE_EXPLORER_TOOLS for item in observations
     )
+    target_indices = spec.target_table_indices or [spec.target_table_index]
+    target_tables = [
+        state["retrieved_tables"][index]
+        for index in target_indices
+        if isinstance(index, int)
+        and 0 <= index < len(state.get("retrieved_tables", []))
+    ]
     parser_is_uncertain = any(
         table.metadata.get("parser_issues")
         or any(
             re.fullmatch(r"(?:column|unnamed)_?\d+", str(column), re.IGNORECASE)
             for column in table.columns
         )
-        for table in state.get("retrieved_tables", [])
+        for table in target_tables
     )
     return bool(
         state.get("repair_feedback")
@@ -1996,29 +2058,60 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
     )
 
     if spec.operation == "visualize":
-        x_column = spec.x_column or spec.group_by
-        y_column = spec.y_column or spec.value_column or spec.metric
+        planned_x = spec.x_column or spec.group_by
+        planned_y = spec.y_column or spec.value_column or spec.metric
+        x_column, y_column = _resolve_sandbox_chart_columns(
+            state,
+            spec,
+            result_rows,
+        )
         if (
             x_column
             and y_column
             and result_rows
             and all(x_column in row and y_column in row for row in result_rows)
         ):
+            semantic_x = _semantic_sandbox_chart_label(
+                state,
+                spec,
+                x_column,
+                axis="x",
+            )
+            semantic_y = _semantic_sandbox_chart_label(
+                state,
+                spec,
+                y_column,
+                axis="y",
+            )
+            chart_rows = [
+                {
+                    **row,
+                    semantic_x: row.get(x_column),
+                    semantic_y: row.get(y_column),
+                }
+                for row in result_rows
+            ]
             chart_observation = ToolObservation(
                 tool_name="generate_chart",
                 success=True,
                 message=(
                     f"Prepared {spec.chart_type} chart from Pandas sandbox output "
-                    f"using x={x_column}, y={y_column}."
+                    f"using x={semantic_x}, y={semantic_y}."
                 ),
                 data={
                     "chart_type": spec.chart_type,
-                    "x_column": x_column,
-                    "y_column": y_column,
-                    "x_axis_label": spec.x_axis_label or x_column,
-                    "y_axis_label": spec.y_axis_label or y_column,
-                    "title": spec.chart_title or f"{y_column}（按{x_column}）",
-                    "rows": result_rows,
+                    "x_column": semantic_x,
+                    "y_column": semantic_y,
+                    "x_axis_label": (
+                        spec.x_axis_label if x_column == planned_x else semantic_x
+                    )
+                    or semantic_x,
+                    "y_axis_label": (
+                        spec.y_axis_label if y_column == planned_y else semantic_y
+                    )
+                    or semantic_y,
+                    "title": spec.chart_title or f"{semantic_y}（按{semantic_x}）",
+                    "rows": chart_rows,
                     "source": "pandas_sandbox",
                 },
             )
@@ -2041,6 +2134,159 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         **_append_observation(state, observation),
         "compute_result": result,
     }
+
+
+def _resolve_sandbox_chart_columns(
+    state: AgentState,
+    spec: QuerySpec,
+    result_rows: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Resolve chart axes after Pandas code has renamed or derived columns."""
+
+    if not result_rows:
+        return None, None
+    columns = [
+        str(column)
+        for column in result_rows[0]
+        if not str(column).startswith("_source_")
+    ]
+    if not columns:
+        return None, None
+
+    planned_x = spec.x_column or spec.group_by
+    planned_y = spec.y_column or spec.value_column or spec.metric
+    x_column = planned_x if planned_x in columns else None
+    y_column = planned_y if planned_y in columns else None
+    query = state["input"].user_query.lower()
+
+    numeric_columns = []
+    for column in columns:
+        values = pd.Series([row.get(column) for row in result_rows])
+        if pd.to_numeric(values, errors="coerce").notna().any():
+            numeric_columns.append(column)
+
+    if y_column is None:
+        ratio_requested = any(
+            token in query for token in ("占比", "比例", "百分比", "百分之", "%")
+        )
+        if ratio_requested:
+            y_column = next(
+                (
+                    column
+                    for column in numeric_columns
+                    if any(token in column for token in ("占比", "比例", "百分比", "%"))
+                ),
+                None,
+            )
+        if y_column is None:
+            y_column = max(
+                numeric_columns,
+                key=lambda column: (
+                    sum(1 for char in column if char.strip() and char in query),
+                    columns.index(column),
+                ),
+                default=None,
+            )
+
+    if x_column is None:
+        dimension_tokens = (
+            "月份",
+            "日期",
+            "年份",
+            "季度",
+            "班级",
+            "姓名",
+            "名称",
+            "类别",
+            "项目",
+            "地区",
+            "城市",
+            "产品",
+        )
+        x_column = next(
+            (
+                column
+                for token in dimension_tokens
+                if token in query
+                for column in columns
+                if column != y_column and token in column
+            ),
+            None,
+        )
+        if x_column is None:
+            x_column = next(
+                (column for column in columns if column != y_column),
+                None,
+            )
+
+    if x_column == y_column:
+        x_column = next(
+            (column for column in columns if column != y_column),
+            None,
+        )
+    return x_column, y_column
+
+
+def _semantic_sandbox_chart_label(
+    state: AgentState,
+    spec: QuerySpec,
+    column: str,
+    *,
+    axis: str,
+) -> str:
+    generic = {"x", "y", "label", "labels", "category", "categories", "value", "values"}
+    if column.lower() not in generic:
+        return column
+
+    query = state["input"].user_query.lower()
+    planned_label = spec.x_axis_label if axis == "x" else spec.y_axis_label
+    if (
+        planned_label
+        and str(planned_label).lower() not in generic
+        and not re.fullmatch(r"(?:column|unnamed)_?\d+|\d+", str(planned_label), re.I)
+    ):
+        return str(planned_label)
+
+    if axis == "x":
+        dimensions = (
+            (("月份", "每月", "月度"), "月份"),
+            (("季度",), "季度"),
+            (("年份", "年度", "每年"), "年份"),
+            (("日期", "每天", "每日"), "日期"),
+            (("班级",), "班级"),
+            (("城市",), "城市"),
+            (("地区", "区域"), "地区"),
+            (("产品", "商品"), "产品"),
+            (("项目",), "项目"),
+        )
+        return next(
+            (
+                label
+                for tokens, label in dimensions
+                if any(token in query for token in tokens)
+            ),
+            "类别",
+        )
+
+    ratio_requested = any(
+        token in query for token in ("占比", "比例", "百分比", "百分之", "%")
+    )
+    metrics = (
+        "营业利润",
+        "营业收入",
+        "营收",
+        "销售额",
+        "销售",
+        "利润",
+        "收入",
+        "成本",
+        "费用",
+        "数量",
+        "金额",
+        "积分",
+    )
+    metric = next((token for token in metrics if token in query), "数值")
+    return f"{metric}占比(%)" if ratio_requested else metric
 
 
 def _sandbox_result_message(result_rows: list[dict[str, Any]]) -> str:
