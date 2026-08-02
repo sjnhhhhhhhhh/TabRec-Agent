@@ -90,6 +90,7 @@ def prepare_output_repair(state: AgentState) -> dict:
     sandbox_only = bool(
         state.get("config")
         and state["config"].execution_mode == "sandbox_only"
+        and spec is None
     )
     preserved_observations = [
         item
@@ -172,6 +173,31 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         and observation.tool_name == "run_pandas_sandbox"
         and observation.success
     )
+    sandbox_only = bool(
+        state.get("config")
+        and state["config"].execution_mode == "sandbox_only"
+        and spec is None
+    )
+    if sandbox_only:
+        if state.get("task_contract") is None:
+            return ["缺少不可变任务契约，无法验证执行是否回答原问题。"], "explore"
+        if observation is None or observation.tool_name not in {
+            "run_pandas_sandbox",
+            "generate_chart",
+        }:
+            return ["纯沙箱模式没有产生可验证的 Pandas 执行结果。"], "explore"
+        sandbox_observation = next(
+            (
+                item
+                for item in reversed(state.get("tool_observations", []))
+                if item.tool_name == "run_pandas_sandbox" and item.success
+            ),
+            None,
+        )
+        if sandbox_observation is None:
+            return ["没有成功的 Pandas 沙箱执行。"], "explore"
+        if sandbox_observation.data.get("evidence_fallback"):
+            return ["沙箱结果没有返回带来源行号的直接证据。"], "explore"
     if spec and spec.operation == "lookup" and not sandbox_execution:
         if re.fullmatch(r"找到\s*\d+\s*条符合条件的记录。?", answer):
             return ["Lookup 只返回了记录数量，没有回答用户询问的字段。"], "plan"
@@ -316,6 +342,9 @@ def _llm_review(state: AgentState) -> ArtifactReview:
     observation = _latest_execution_observation(state)
     payload = {
         "question": state["input"].contextual_query(),
+        "task_contract": state["task_contract"].model_dump()
+        if state.get("task_contract")
+        else None,
         "query_spec": state["query_spec"].model_dump()
         if state.get("query_spec")
         else None,
@@ -329,9 +358,10 @@ def _llm_review(state: AgentState) -> ArtifactReview:
         ],
     }
     prompt = """Review one completed spreadsheet answer.
-Check whether the answer directly addresses the question, evidence columns support
-the answer, requested filters/ranking/count are preserved, and chart title/x/y
-semantics match the question.
+Check whether the answer directly addresses the question and immutable task
+contract, evidence columns support every material claim, requested grain,
+entities, formula, scope, units, filters, ranking and output shape are preserved,
+and chart title/x/y semantics match the question.
 
 Do not recompute values and do not reject merely for writing style.
 If a Lookup selected the wrong answer field or omitted the requested field from

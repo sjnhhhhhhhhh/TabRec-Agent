@@ -508,6 +508,12 @@ class MiMoRAGAdapter:
                 "parser_source": parser_source,
                 "parser_issues": parser_issues,
                 "detected_regions": detected_regions,
+                "sheet_dimensions": {
+                    "max_row": sheet.max_row,
+                    "max_column": sheet.max_column,
+                    "used_range": sheet.calculate_dimension(),
+                    "merged_ranges": [str(item) for item in sheet.merged_cells.ranges],
+                },
                 "region": {
                     "min_row": min_row,
                     "max_row": region_max_row,

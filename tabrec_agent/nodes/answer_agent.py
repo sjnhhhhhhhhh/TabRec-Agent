@@ -64,6 +64,7 @@ def _write_answer(state: AgentState, grounded_draft: str) -> str:
     payload = {
         "question_and_conversation": state["input"].contextual_query(),
         "task_route": _dump(state.get("task_route")),
+        "task_contract": _dump(state.get("task_contract")),
         "query_spec": _dump(state.get("query_spec")),
         "selected_table": table,
         "grounded_draft": grounded_draft,
@@ -164,6 +165,14 @@ def _tool_trace(state: AgentState) -> list[dict[str, Any]]:
 
 
 def _task_specific_contract(state: AgentState) -> str:
+    task_contract = state.get("task_contract")
+    if task_contract is not None:
+        return (
+            "Treat this task contract as immutable and answer every requested "
+            "part without changing its grain, formula, entities, scope, units or "
+            "output shape: "
+            + json.dumps(task_contract.model_dump(), ensure_ascii=False)
+        )
     spec = state.get("query_spec")
     if spec and spec.operation == "analyze" and spec.analysis_type == "relationship":
         return (

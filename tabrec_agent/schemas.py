@@ -99,6 +99,20 @@ class MainAgentConfig(BaseModel):
     max_source_explorations: int = Field(default=1, ge=0, le=3)
     enable_pandas_sandbox: bool = True
     pandas_sandbox_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
+    sandbox_raw_max_rows: int = Field(default=5000, ge=100, le=20000)
+    sandbox_raw_max_columns: int = Field(default=120, ge=10, le=300)
+
+
+class TaskContract(BaseModel):
+    original_question: str
+    objective: str
+    grain: str = ""
+    entities: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    formula: str = ""
+    required_scope: str = ""
+    output_shape: str = ""
+    invariants: list[str] = Field(default_factory=list)
 
 
 class WorkbookMeta(BaseModel):

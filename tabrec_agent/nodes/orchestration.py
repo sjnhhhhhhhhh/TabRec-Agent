@@ -4,15 +4,20 @@ from tabrec_agent.state import AgentState
 
 def prepare_run(state: AgentState) -> dict:
     # B owns this node: initialize main-agent bookkeeping before any tool call.
+    config = state.get("config") or MainAgentConfig()
+    sandbox_only = config.execution_mode == "sandbox_only"
     return {
-        "config": state.get("config") or MainAgentConfig(),
+        "config": config,
         "errors": state.get("errors", []),
         "retry_count": state.get("retry_count", {}),
         "route_history": [*state.get("route_history", []), "prepare_run"],
-        "react_step": state.get("react_step", 0),
-        "review_step": state.get("review_step", 0),
-        "repair_feedback": state.get("repair_feedback", ""),
-        "tool_observations": state.get("tool_observations", []),
+        "react_step": 0 if sandbox_only else state.get("react_step", 0),
+        "review_step": 0 if sandbox_only else state.get("review_step", 0),
+        "repair_feedback": "" if sandbox_only else state.get("repair_feedback", ""),
+        "tool_observations": [] if sandbox_only else state.get("tool_observations", []),
+        "sandbox_attempts": [],
+        "task_contract": None if sandbox_only else state.get("task_contract"),
+        "query_spec": None if sandbox_only else state.get("query_spec"),
         "explorer_observations": state.get("explorer_observations", []),
         "user_intervention_count": state.get("user_intervention_count", 0),
     }

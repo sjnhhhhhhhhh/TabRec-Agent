@@ -946,6 +946,8 @@ def choose_sandbox_only_action(
     config: MainAgentConfig,
     *,
     task_route: Any = None,
+    task_contract: Any = None,
+    sandbox_attempts: list[dict[str, Any]] | None = None,
     repair_feedback: str = "",
 ) -> ReActAction:
     """Choose the next action without creating or consulting a QuerySpec."""
@@ -962,6 +964,7 @@ def choose_sandbox_only_action(
             "columns": table.columns,
             "sample_rows": _safe_preview_rows(table.rows, 3),
             "parser_issues": table.metadata.get("parser_issues", []),
+            "sheet_dimensions": table.metadata.get("sheet_dimensions", {}),
         }
         for index, table in enumerate(tables[:8])
     ]
@@ -973,6 +976,11 @@ def choose_sandbox_only_action(
         task_route.model_dump()
         if hasattr(task_route, "model_dump")
         else task_route
+    )
+    contract_payload = (
+        task_contract.model_dump()
+        if hasattr(task_contract, "model_dump")
+        else task_contract
     )
     prompt = f"""
 You are the sole controller of a read-only Excel analysis agent. There is no
@@ -1004,6 +1012,10 @@ Sandbox contract:
   `df` are preloaded. Imports and file/network access are forbidden.
 - Selected parsed sheets are `tables["table_0"]`, `tables["table_1"]`, ...;
   `df` aliases the first selected table.
+- Complete raw used-range grids are automatically exposed as
+  `tables["raw_sheet_0"]`, `tables["raw_sheet_1"]`, ... with Excel-letter
+  columns and `_excel_row`. Prefer these when parsed headers dropped data,
+  merged unrelated regions, or encoded a data row into column names.
 - Successful inspect_region actions add `raw_region_N` wide coordinate tables
   and `raw_cells_N` long cell tables to `tables`.
 - Code must assign the requested final value/table to `result` and supporting
@@ -1027,9 +1039,38 @@ Control policy:
    sandbox result and evidence. A chart additionally requires generate_chart.
 6. Do not invent a business meaning, formula, entity, unit or value absent from
    the workbook.
+7. For an open-ended summary/analysis, profile the complete table before
+   answering: describe its purpose and scope, calculate central totals or
+   distributions that the data supports, identify extremes/outliers or missing
+   patterns, and clearly separate observations from interpretation.
+8. Preserve analytical grain exactly. For quarterly QoQ growth from monthly
+   data, first sum the months in each quarter, then compute
+   `(current_quarter - previous_quarter) / previous_quarter`; never average
+   monthly growth rates. For a trend over a date interval, evaluate every
+   adjacent observation in chronological order rather than comparing only the
+   first and last values.
 
 Return strict JSON only:
-{{"tool_name":"...","rationale":"...","args":{{...}}}}
+{{
+  "task_contract": {{
+    "original_question":"verbatim user question",
+    "objective":"what must be answered",
+    "grain":"row/month/quarter/entity/etc.",
+    "entities":[],
+    "metrics":[],
+    "formula":"explicit formula or empty",
+    "required_scope":"rows/sheets that must be covered",
+    "output_shape":"scalar/table/chart/analysis",
+    "invariants":["facts the execution must not silently change"]
+  }},
+  "tool_name":"...",
+  "rationale":"...",
+  "args":{{}}
+}}
+
+Create the task contract on the first action. When a Current task contract is
+present, copy it exactly; do not reinterpret or weaken it. Tool errors may
+change the execution method, never the contract.
 
 User question:
 {user_query}
@@ -1037,11 +1078,17 @@ User question:
 Intent hint (not an execution plan):
 {json.dumps(route_payload, ensure_ascii=False, default=str, indent=2)}
 
+Current task contract:
+{json.dumps(contract_payload, ensure_ascii=False, default=str, indent=2)}
+
 Candidate sheets:
 {json.dumps(table_summaries, ensure_ascii=False, default=str, indent=2)}
 
 Recent observations and prior code/errors:
 {json.dumps(observation_payload, ensure_ascii=False, default=str, indent=2)}
+
+Persistent sandbox attempts:
+{json.dumps((sandbox_attempts or [])[-4:], ensure_ascii=False, default=str, indent=2)}
 
 Output-review feedback:
 {repair_feedback or "(none)"}
@@ -1075,6 +1122,13 @@ Output-review feedback:
     if tool_name not in allowed:
         raise ValueError(f"Unsupported sandbox-only action: {tool_name}")
     args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+    contract = raw.get("task_contract")
+    if contract_payload is None:
+        if not isinstance(contract, dict):
+            raise ValueError("The first sandbox-only action requires a task_contract")
+        args["_task_contract"] = contract
+    else:
+        args["_task_contract"] = contract_payload
     if tool_name == "run_pandas_sandbox":
         args["code"] = _strip_preloaded_imports(
             _strip_code_fences(str(args.get("code") or ""))

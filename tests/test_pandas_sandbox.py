@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from openpyxl import Workbook
 
 from tabrec_agent.nodes.react_loop import execute_react_action, plan_react_action
 from tabrec_agent.plan_validation import assess_query_spec
@@ -113,6 +114,13 @@ def test_sandbox_only_controller_skips_query_spec(monkeypatch):
             args={
                 "table_indices": [0],
                 "code": "result = df[['姓名', '收入']]\nevidence = result",
+                "_task_contract": {
+                    "original_question": "wrong placeholder",
+                    "objective": "找出收入最高的人",
+                    "grain": "姓名",
+                    "metrics": ["收入"],
+                    "output_shape": "scalar",
+                },
             },
         ),
     )
@@ -131,6 +139,8 @@ def test_sandbox_only_controller_skips_query_spec(monkeypatch):
 
     assert planned["pending_action"].tool_name == "run_pandas_sandbox"
     assert "query_spec" not in planned
+    assert planned["task_contract"].original_question == "谁的收入最高？"
+    assert "_task_contract" not in planned["pending_action"].args
 
 
 def test_pandas_sandbox_executes_without_query_spec_and_can_render_chart():
@@ -189,6 +199,103 @@ def test_pandas_sandbox_executes_without_query_spec_and_can_render_chart():
     assert charted["compute_result"].success is True
     assert charted["tool_observations"][-1].tool_name == "generate_chart"
     assert charted["tool_observations"][-1].data["source"] == "pandas_sandbox"
+
+
+def test_failed_sandbox_refinement_does_not_erase_last_valid_result():
+    table = TableIR(
+        table_id="income:Sheet1",
+        workbook_id="income.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B2",
+        columns=["姓名", "收入"],
+        rows=[{"姓名": "稻壳1", "收入": 500}],
+    )
+    state = {
+        "input": InputPayload(user_query="收入是多少？", index_name="benchmark"),
+        "config": MainAgentConfig(execution_mode="sandbox_only"),
+        "retrieved_tables": [table],
+        "pending_action": ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Read the value.",
+            args={"code": "result = df\nevidence = result"},
+        ),
+        "tool_observations": [],
+        "sandbox_attempts": [],
+        "route_history": [],
+        "react_step": 1,
+    }
+    successful = execute_react_action(state)
+
+    failed = execute_react_action(
+        {
+            **state,
+            **successful,
+            "pending_action": ReActAction(
+                tool_name="run_pandas_sandbox",
+                rationale="Attempt a refinement.",
+                args={"code": "import os\nresult = df"},
+            ),
+            "react_step": 2,
+        }
+    )
+
+    assert failed["compute_result"].success is True
+    assert failed["compute_result"].value == successful["compute_result"].value
+    assert failed["sandbox_attempts"][-1]["success"] is False
+
+
+def test_sandbox_only_exposes_complete_raw_sheet_without_header_parsing(tmp_path):
+    workbook_path = tmp_path / "complex.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet.append(["日期", "收入"])
+    sheet.append(["2020-01-01", 3128])
+    sheet.append(["2020-01-02", 2198])
+    workbook.save(workbook_path)
+
+    table = TableIR(
+        table_id="complex:Sheet1",
+        workbook_id=str(workbook_path),
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        # Simulate a broken parser that consumed the first data row as headers.
+        columns=["日期 > 2020-01-01", "收入 > 3128"],
+        rows=[{"日期 > 2020-01-01": "2020-01-02", "收入 > 3128": 2198}],
+        metadata={"resolved_path": str(workbook_path)},
+    )
+    state = {
+        "input": InputPayload(user_query="列出每日收入", index_name="benchmark"),
+        "config": MainAgentConfig(execution_mode="sandbox_only"),
+        "retrieved_tables": [table],
+        "pending_action": ReActAction(
+            tool_name="run_pandas_sandbox",
+            rationale="Use the complete raw sheet.",
+            args={
+                "table_indices": [0],
+                "code": (
+                    "raw = tables['raw_sheet_0']\n"
+                    "result = raw[raw['_excel_row'] >= 2][['A', 'B', "
+                    "'_source_table_id', '_source_row']]\n"
+                    "evidence = result"
+                ),
+            },
+        ),
+        "tool_observations": [],
+        "sandbox_attempts": [],
+        "route_history": [],
+        "react_step": 1,
+    }
+
+    executed = execute_react_action(state)
+
+    rows = executed["tool_observations"][-1].data["result_rows"]
+    assert rows[0]["A"] == "2020-01-01"
+    assert rows[0]["B"] == 3128
+    assert executed["tool_observations"][-1].data["evidence_fallback"] is False
+    assert executed["sandbox_attempts"][-1]["raw_sheets"][0]["source_rows"] == 3
 
 
 @pytest.mark.parametrize(

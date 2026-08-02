@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -25,6 +26,7 @@ from tabrec_agent.schemas import (
     QuerySpec,
     ReActAction,
     RetrievalDisambiguation,
+    TaskContract,
     TaskRoute,
     ToolObservation,
 )
@@ -68,6 +70,23 @@ def plan_react_action(state: AgentState) -> dict:
 
     if _sandbox_only_enabled(state):
         action, controller_error = _choose_sandbox_only_action(state)
+        action_args = dict(action.args)
+        raw_contract = action_args.pop("_task_contract", None)
+        if state.get("task_contract") is None and isinstance(raw_contract, dict):
+            try:
+                updates["task_contract"] = TaskContract.model_validate(
+                    {
+                        **raw_contract,
+                        "original_question": state["input"].user_query,
+                    }
+                )
+            except Exception as error:  # noqa: BLE001
+                controller_error = (
+                    f"{controller_error}; {error}"
+                    if controller_error
+                    else f"Invalid task contract: {error}"
+                )
+        action = action.model_copy(update={"args": action_args})
         if controller_error:
             updates["errors"] = [
                 *state.get("errors", []),
@@ -224,6 +243,8 @@ def _choose_sandbox_only_action(
                 state.get("tool_observations", []),
                 config,
                 task_route=state.get("task_route"),
+                task_contract=state.get("task_contract"),
+                sandbox_attempts=state.get("sandbox_attempts", []),
                 repair_feedback=state.get("repair_feedback", ""),
             ),
             None,
@@ -1974,7 +1995,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         )
 
     action_code = _clean_action_code(action.args.get("code"))
-    code = action_code or spec.pandas_code
+    code = action_code or (spec.pandas_code if spec is not None else "")
     if not code:
         return _failed_tool(
             state,
@@ -2021,6 +2042,12 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         sandbox_tables[canonical_name] = frame.to_dict(orient="records")
         sandbox_aliases[table.table_id] = canonical_name
 
+    full_raw_catalog = _materialize_full_raw_sheet_tables(
+        state,
+        table_indices,
+        sandbox_tables,
+        sandbox_aliases,
+    )
     raw_catalog = _materialize_raw_region_tables(
         state,
         sandbox_tables,
@@ -2031,12 +2058,15 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         if frames
         else pd.DataFrame()
     )
-    if combined.empty and not raw_catalog:
-        return _failed_tool(
+    if combined.empty and not raw_catalog and not full_raw_catalog:
+        return _sandbox_failed_tool(
             state,
-            "run_pandas_sandbox",
             "No parsed rows or inspected workbook regions are available.",
-            {"filters": spec.filter_conditions, "table_indices": table_indices},
+            {
+                "filters": spec.filter_conditions if spec is not None else [],
+                "table_indices": table_indices,
+            },
+            code=code,
         )
 
     try:
@@ -2047,9 +2077,8 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
             timeout_seconds=config.pandas_sandbox_timeout_seconds,
         )
     except SandboxValidationError as error:
-        return _failed_tool(
+        return _sandbox_failed_tool(
             state,
-            "run_pandas_sandbox",
             str(error),
             {
                 "operation": "pandas_sandbox",
@@ -2059,11 +2088,11 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
                 "code_preview": code[:4000],
                 "error_type": "validation",
             },
+            code=code,
         )
     if not sandbox_result.success:
-        return _failed_tool(
+        return _sandbox_failed_tool(
             state,
-            "run_pandas_sandbox",
             sandbox_result.error or "Pandas sandbox execution failed.",
             {
                 "operation": "pandas_sandbox",
@@ -2073,6 +2102,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
                 "code_preview": code[:4000],
                 "error_type": "execution",
             },
+            code=code,
         )
 
     result_rows = sandbox_result.result_rows
@@ -2081,7 +2111,10 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         not evidence_frame.empty
         and {"_source_table_id", "_source_row"}.issubset(evidence_frame.columns)
     )
-    if not has_lineage:
+    if (
+        not has_lineage
+        and config.execution_mode != "sandbox_only"
+    ):
         evidence_frame = (
             combined.head(min(spec.limit if spec is not None else 20, 20)).copy()
             if not combined.empty
@@ -2101,6 +2134,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
             "rows_used": len(combined),
             "available_tables": list(sandbox_tables),
             "raw_regions_used": raw_catalog,
+            "raw_sheets_available": full_raw_catalog,
             "result_type": sandbox_result.result_type,
             "result_rows": result_rows,
             "evidence_rows": evidence_rows,
@@ -2131,6 +2165,7 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
         )
         + [
             f"pandas sandbox: {sandbox_result.result_type}; tables={len(table_indices)}",
+            f"raw sheets available: {[item['name'] for item in full_raw_catalog]}",
             f"result rows: {len(result_rows)}; truncated={sandbox_result.truncated}",
         ],
         cited_cells=citations,
@@ -2212,10 +2247,27 @@ def _run_pandas_sandbox(state: AgentState, action: ReActAction) -> dict:
                 "compute_result": result,
             }
 
-    return {
+    updates = {
         **_append_observation(state, observation),
         "compute_result": result,
+        "sandbox_attempts": [
+            *state.get("sandbox_attempts", []),
+            {
+                "step": state.get("react_step", 0),
+                "success": bool(result_rows),
+                "code": code,
+                "result_type": sandbox_result.result_type,
+                "result_rows": result_rows[:20],
+                "evidence_has_lineage": has_lineage,
+                "available_tables": list(sandbox_tables),
+                "raw_sheets": full_raw_catalog,
+            },
+        ][-6:],
     }
+    previous_result = state.get("compute_result")
+    if not result.success and previous_result is not None and previous_result.success:
+        updates["compute_result"] = previous_result
+    return updates
 
 
 def _resolve_sandbox_chart_columns(
@@ -2398,6 +2450,110 @@ def _clean_action_code(value: Any) -> str:
         code = re.sub(r"^```(?:python)?\s*", "", code, flags=re.IGNORECASE)
         code = re.sub(r"\s*```$", "", code)
     return code.strip()
+
+
+def _materialize_full_raw_sheet_tables(
+    state: AgentState,
+    table_indices: list[int],
+    sandbox_tables: dict[str, list[dict[str, Any]]],
+    aliases: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Expose complete bounded used-range grids without header interpretation."""
+
+    from openpyxl import load_workbook
+    from openpyxl.utils import get_column_letter
+    from openpyxl.utils.cell import range_boundaries
+
+    config = state["config"]
+    catalog: list[dict[str, Any]] = []
+    for position, table_index in enumerate(table_indices):
+        table = state["retrieved_tables"][table_index]
+        path = next(
+            (
+                candidate
+                for value in (
+                    table.metadata.get("resolved_path"),
+                    table.workbook_id,
+                    table.metadata.get("source_path"),
+                )
+                if value
+                and (candidate := Path(str(value)).expanduser()).exists()
+                and candidate.is_file()
+            ),
+            None,
+        )
+        if path is None:
+            continue
+        workbook = load_workbook(path, read_only=False, data_only=True)
+        try:
+            sheet = (
+                workbook[table.sheet_name]
+                if table.sheet_name in workbook.sheetnames
+                else workbook.worksheets[0]
+            )
+            try:
+                min_col, min_row, max_col, max_row = range_boundaries(
+                    sheet.calculate_dimension()
+                )
+            except (TypeError, ValueError):
+                min_col, min_row = 1, 1
+                max_col, max_row = max(sheet.max_column, 1), max(sheet.max_row, 1)
+            source_max_row = int(max_row)
+            source_max_col = int(max_col)
+            max_row = min(source_max_row, config.sandbox_raw_max_rows)
+            max_col = min(source_max_col, config.sandbox_raw_max_columns)
+
+            merged_values: dict[tuple[int, int], Any] = {}
+            for merged in sheet.merged_cells.ranges:
+                value = sheet.cell(merged.min_row, merged.min_col).value
+                for row_number in range(merged.min_row, merged.max_row + 1):
+                    for column_number in range(merged.min_col, merged.max_col + 1):
+                        merged_values[(row_number, column_number)] = value
+
+            records: list[dict[str, Any]] = []
+            for row_number in range(min_row, max_row + 1):
+                record: dict[str, Any] = {
+                    "_excel_row": row_number,
+                    "_source_row": row_number,
+                    "_source_table_id": table.table_id,
+                    "_source_sheet": sheet.title,
+                }
+                has_value = False
+                for column_number in range(min_col, max_col + 1):
+                    value = merged_values.get(
+                        (row_number, column_number),
+                        sheet.cell(row_number, column_number).value,
+                    )
+                    if value not in (None, ""):
+                        has_value = True
+                    record[get_column_letter(column_number)] = value
+                if has_value:
+                    records.append(record)
+
+            name = f"raw_sheet_{position}"
+            sandbox_tables[name] = records
+            aliases[f"{table.table_id}:raw"] = name
+            catalog.append(
+                {
+                    "name": name,
+                    "table_index": table_index,
+                    "workbook": path.name,
+                    "sheet": sheet.title,
+                    "used_range": sheet.calculate_dimension(),
+                    "source_rows": source_max_row,
+                    "source_columns": source_max_col,
+                    "loaded_rows": len(records),
+                    "loaded_columns": max_col - min_col + 1,
+                    "truncated": (
+                        source_max_row > config.sandbox_raw_max_rows
+                        or source_max_col > config.sandbox_raw_max_columns
+                    ),
+                    "merged_ranges": [str(item) for item in sheet.merged_cells.ranges],
+                }
+            )
+        finally:
+            workbook.close()
+    return catalog
 
 
 def _materialize_raw_region_tables(
@@ -3711,6 +3867,33 @@ def _failed_tool(
         **_append_observation(state, observation),
         "compute_result": result,
     }
+
+
+def _sandbox_failed_tool(
+    state: AgentState,
+    message: str,
+    data: dict[str, Any],
+    *,
+    code: str,
+) -> dict:
+    updates = {
+        **_failed_tool(state, "run_pandas_sandbox", message, data),
+        "sandbox_attempts": [
+            *state.get("sandbox_attempts", []),
+            {
+                "step": state.get("react_step", 0),
+                "success": False,
+                "code": code,
+                "error": message,
+                "available_columns": data.get("available_columns", []),
+                "available_tables": data.get("available_tables", []),
+            },
+        ][-6:],
+    }
+    previous_result = state.get("compute_result")
+    if previous_result is not None and previous_result.success:
+        updates["compute_result"] = previous_result
+    return updates
 
 
 def _ask_user_select_table(state: AgentState, action: ReActAction) -> dict:
