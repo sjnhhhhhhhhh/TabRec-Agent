@@ -74,6 +74,40 @@ def test_visual_plan_requires_axes_labels_and_numeric_values():
     assert "可视化纵轴没有可识别的数值数据。" in assessed.validation_issues
 
 
+def test_province_chart_rejects_project_name_as_missing_group_dimension():
+    table = TableIR(
+        table_id="buildings",
+        workbook_id="buildings.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        columns=["项目名称", "建筑高度"],
+        rows=[
+            {"项目名称": "上海中心", "建筑高度": 632},
+            {"项目名称": "中信广场（广州）", "建筑高度": 391},
+        ],
+    )
+    assessed = assess_query_spec(
+        "全国超高层建筑各省份有多少栋？画柱状图",
+        QuerySpec(
+            operation="visualize",
+            x_column="项目名称",
+            group_by="项目名称",
+            aggregation="count",
+            chart_title="各省份建筑数量",
+            x_axis_label="省份",
+            y_axis_label="数量（栋）",
+            confidence=0.99,
+        ),
+        [table],
+    )
+
+    assert assessed.confidence < 0.6
+    assert assessed.validation_checks["province_dimension_available"] is False
+    assert assessed.validation_checks["province_dimension_preserved"] is False
+    assert any("不能用城市、区县或项目名称代替" in issue for issue in assessed.validation_issues)
+
+
 def test_dataframe_calculation_plan_is_valid_without_legacy_aggregation():
     table = _table().model_copy(
         update={

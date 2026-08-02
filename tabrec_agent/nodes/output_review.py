@@ -49,9 +49,19 @@ def review_output(state: AgentState) -> dict:
     reached_limit = state.get("review_step", 0) >= max_steps
     if issues and reached_limit:
         final = state.get("final_answer")
+        spec = state.get("query_spec")
+        visual_failure = bool(spec and spec.operation == "visualize")
         if final is not None:
+            answer = final.answer
+            if visual_failure:
+                answer = (
+                    "当前无法可靠生成这张图表："
+                    + "；".join(issues)
+                    + "。请补充包含所需分组维度的表格字段后再试。"
+                )
             final = final.model_copy(
                 update={
+                    "answer": answer,
                     "warnings": [
                         *final.warnings,
                         "输出审查达到修复上限：" + "；".join(issues),
@@ -68,6 +78,11 @@ def review_output(state: AgentState) -> dict:
                 reviewer=reviewer,
             ),
             "final_answer": final,
+            "tool_observations": [
+                item
+                for item in state.get("tool_observations", [])
+                if not (visual_failure and item.tool_name == "generate_chart")
+            ],
             "errors": errors,
         }
 
@@ -151,10 +166,10 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
     spec = state.get("query_spec")
     if final is None or not final.answer.strip():
         return ["最终答案为空。"], "answer"
+    if result is not None and result.error == "clarification_required":
+        return [], "none"
     if result is None or not result.success:
         return ["执行结果不可用。"], "explore"
-    if result.error == "clarification_required":
-        return [], "none"
 
     answer = final.answer.strip()
     observation = _latest_execution_observation(state)
@@ -253,6 +268,36 @@ def _review_chart(
 
     query = _normalize(state["input"].user_query)
     table = _selected_table(state)
+    if _asks_for_province_chart(state["input"].user_query):
+        province_columns = [
+            column
+            for column in (table.columns if table else [])
+            if re.search(r"省份|省级|所在省|所属省|province", column, re.I)
+        ]
+        if not province_columns:
+            return [
+                "源表没有可验证的省份字段，不能从项目名称中猜测省份后直接出图。"
+            ], "plan"
+        invalid_labels = [
+            str(row.get(x_column))
+            for row in rows
+            if not _is_province_level_label(row.get(x_column))
+        ]
+        if invalid_labels:
+            return [
+                "省份横轴包含非省级行政区或项目名称："
+                + "、".join(invalid_labels[:6])
+            ], "plan"
+    if _asks_for_count_chart(state["input"].user_query):
+        if data.get("aggregation") != "count" or _normalize(y_column) not in {
+            "count",
+            "数量",
+            "栋数",
+            "记录数",
+        }:
+            return [
+                "用户要求统计数量，但图表没有执行分组计数，不能用其他数值字段求和后改名为数量。"
+            ], "plan"
     generic_leaves = {
         "金额",
         "比例",
@@ -288,6 +333,35 @@ def _review_chart(
             "用户明确提到的字段没有用于图表轴：" + "、".join(missing)
         ], "plan"
     return [], "none"
+
+
+def _asks_for_count_chart(query: str) -> bool:
+    return bool(
+        re.search(
+            r"多少栋|栋数|数量|多少个|个数|\bcount\b|number\s+of",
+            query,
+            re.I,
+        )
+    )
+
+
+def _asks_for_province_chart(query: str) -> bool:
+    return bool(re.search(r"省份|省级行政区|各省|\bprovinces?\b", query, re.I))
+
+
+def _is_province_level_label(value: Any) -> bool:
+    normalized = re.sub(
+        r"\s+|特别行政区$|维吾尔自治区$|壮族自治区$|回族自治区$|自治区$|省$|市$",
+        "",
+        str(value or ""),
+    )
+    return normalized in {
+        "北京", "天津", "上海", "重庆",
+        "河北", "山西", "辽宁", "吉林", "黑龙江", "江苏", "浙江", "安徽",
+        "福建", "江西", "山东", "河南", "湖北", "湖南", "广东", "海南",
+        "四川", "贵州", "云南", "陕西", "甘肃", "青海", "台湾",
+        "内蒙古", "广西", "西藏", "宁夏", "新疆", "香港", "澳门",
+    }
 
 
 def _llm_review(state: AgentState) -> ArtifactReview:

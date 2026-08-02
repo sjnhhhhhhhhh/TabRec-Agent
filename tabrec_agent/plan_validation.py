@@ -186,15 +186,22 @@ def assess_query_spec(
                     critical=True,
                 )
     elif operation == "visualize":
+        x_column = spec.group_by or spec.x_column
         y_column = spec.y_column or spec.value_column
+        is_count_chart = spec.aggregation == "count"
         check(
             "chart_axes_present",
             bool(
-                spec.x_column
-                and y_column
-                and spec.x_column in primary_columns
-                and y_column in primary_columns
-                and spec.x_column != y_column
+                x_column
+                and x_column in primary_columns
+                and (
+                    is_count_chart
+                    or (
+                        y_column
+                        and y_column in primary_columns
+                        and x_column != y_column
+                    )
+                )
             ),
             "可视化计划缺少有效且不同的横纵轴字段。",
             critical=True,
@@ -206,7 +213,10 @@ def assess_query_spec(
         )
         check(
             "chart_value_is_numeric",
-            bool(primary and y_column and _column_is_numeric(primary, y_column)),
+            bool(
+                is_count_chart
+                or (primary and y_column and _column_is_numeric(primary, y_column))
+            ),
             "可视化纵轴没有可识别的数值数据。",
             critical=True,
         )
@@ -329,6 +339,27 @@ def assess_query_spec(
             "grouping_preserved",
             bool(spec.group_by or spec.x_column or uses_sandbox),
             "问题要求按类别/逐项处理，但计划没有分组或横轴字段。",
+            critical=True,
+        )
+
+    if operation != "clarify" and _asks_for_province_grouping(user_query):
+        province_columns = [
+            column
+            for table in selected_tables
+            for column in table.columns
+            if re.search(r"省份|省级|所在省|所属省|province", column, re.I)
+        ]
+        planned_dimension = spec.group_by or spec.x_column or ""
+        check(
+            "province_dimension_available",
+            bool(province_columns),
+            "用户要求按省份统计，但源表没有可验证的省份字段；不能用城市、区县或项目名称代替。",
+            critical=True,
+        )
+        check(
+            "province_dimension_preserved",
+            bool(re.search(r"省份|省级|所在省|所属省|province", planned_dimension, re.I)),
+            "计划没有把省份作为真实分组维度。",
             critical=True,
         )
 
@@ -495,7 +526,18 @@ def _asks_for_grouping(query: str) -> bool:
     return bool(
         re.search(
             r"(?:各|每个|逐|按[^，。,.]{0,8})(?:地区|区域|部门|类别|班级|月份|"
-            r"年份|年度|产品|项目|城市|sheet|worksheet)|\b(?:by|per)\b",
+            r"年份|年度|产品|项目|城市|省份|省级|sheet|worksheet)|\b(?:by|per)\b",
+            query,
+            re.I,
+        )
+    )
+
+
+def _asks_for_province_grouping(query: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:各|每个|逐|按[^，。,.]{0,8})?(?:省份|省级行政区|各省)|"
+            r"\b(?:province|provinces)\b",
             query,
             re.I,
         )

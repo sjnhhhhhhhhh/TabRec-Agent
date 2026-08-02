@@ -412,7 +412,10 @@ def _build_prompt(
         "visualize": (
             "This is a visualization task. Set chart_type, x_column, y_column, "
             "chart_title, x_axis_label and y_axis_label. The axis semantics must "
-            "directly match the user's requested dimensions and metric."
+            "directly match the user's requested dimensions and metric. For a "
+            "grouped row count, set aggregation=count, group_by/x_column to the "
+            "real category column, and leave y_column/value_column empty; never "
+            "sum an unrelated numeric field and relabel it as a count."
         ),
         "compare": (
             "This is a comparison task. First follow the execution strategy skill. "
@@ -564,6 +567,11 @@ Rules:
 30. For two named rows, represent the alternatives in one filter step using
     operator=in and a value list. Do not emit two AND filters for the same entity
     column.
+31. A requested grouping dimension must be supported by a real source column.
+    If the user asks for province-level counts but the source has no province
+    field, use operation=clarify and explain that province cannot be verified.
+    Never substitute project names, cities or districts for provinces, and never
+    relabel a different axis as province.
 
 Source decision examples:
 - Query "A 项目的收入是多少？" with otherwise equivalent 2023 and 2024 editions:

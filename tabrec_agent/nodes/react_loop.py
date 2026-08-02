@@ -93,6 +93,17 @@ def plan_react_action(state: AgentState) -> dict:
         report = state["exploration_report"]
         action = _action_from_exploration_report(state, spec, report)
         updates.update(_mark_exploration_report_applied(state, report))
+    elif spec.validation_checks.get("province_dimension_available") is False:
+        action = ReActAction(
+            tool_name="ask_clarification",
+            rationale="The requested province dimension is absent from the source schema.",
+            args={
+                "question": (
+                    "当前召回表格没有可验证的“省份”字段，无法可靠统计各省份建筑数量。"
+                    "请补充包含省份或标准所在地字段的数据后再生成图表。"
+                )
+            },
+        )
     elif source_action is not None:
         action = source_action
     elif _should_generate_chart_from_existing_result(state, spec):
@@ -187,6 +198,8 @@ def _should_generate_chart_from_existing_result(
     spec: QuerySpec,
 ) -> bool:
     if spec.operation != "visualize":
+        return False
+    if spec.validation_issues and spec.confidence < 0.6:
         return False
     observations = state.get("tool_observations", [])
     last_data_index = max(
@@ -3041,17 +3054,32 @@ def _period_rows(
 
 def _generate_chart(state: AgentState, action: ReActAction) -> dict:
     spec = state["query_spec"]
+    if (
+        spec.validation_checks.get("province_dimension_available") is False
+        or spec.validation_checks.get("province_dimension_preserved") is False
+    ):
+        return _failed_tool(
+            state,
+            "generate_chart",
+            "Cannot generate a province chart without a verified province dimension.",
+            {"validation_issues": spec.validation_issues},
+        )
     table_index = _safe_table_index(action.args.get("table_index", 0), state)
     table = state["retrieved_tables"][table_index]
     frame = _prepared_frame(table, spec)
-    x_column = spec.x_column or spec.group_by or _pick_label_column(frame)
+    x_column = spec.group_by or spec.x_column or _pick_label_column(frame)
     y_column = (
         spec.y_column
         or spec.value_column
         or spec.metric
         or _pick_numeric_column(frame)
     )
-    if not x_column or not y_column or x_column not in frame or y_column not in frame:
+    is_count_chart = spec.aggregation == "count"
+    if (
+        not x_column
+        or x_column not in frame
+        or (not is_count_chart and (not y_column or y_column not in frame))
+    ):
         return _failed_tool(
             state,
             "generate_chart",
@@ -3059,15 +3087,23 @@ def _generate_chart(state: AgentState, action: ReActAction) -> dict:
             {"x_column": x_column, "y_column": y_column},
         )
 
-    chart_frame = frame[[x_column, y_column, "_source_row"]].copy()
-    chart_frame[y_column] = _numeric_series(chart_frame[y_column])
-    chart_frame = chart_frame.dropna(subset=[y_column])
-    aggregation = spec.aggregation
-    if aggregation not in {"sum", "mean", "median", "max", "min"}:
+    aggregation = "count" if is_count_chart else spec.aggregation
+    if is_count_chart:
+        chart_frame = frame[[x_column, "_source_row"]].copy()
+        chart_frame = chart_frame.dropna(subset=[x_column])
+        chart_frame = (
+            chart_frame.groupby(x_column, dropna=False)
+            .size()
+            .reset_index(name="count")
+        )
+        y_column = "count"
+    else:
+        chart_frame = frame[[x_column, y_column, "_source_row"]].copy()
+        chart_frame[y_column] = _numeric_series(chart_frame[y_column])
+        chart_frame = chart_frame.dropna(subset=[y_column])
+    if aggregation not in {"count", "sum", "mean", "median", "max", "min"}:
         aggregation = "sum"
-    if spec.group_by and spec.group_by in frame.columns:
-        x_column = spec.group_by
-    if chart_frame[x_column].duplicated().any():
+    if not is_count_chart and chart_frame[x_column].duplicated().any():
         chart_frame = (
             chart_frame.groupby(x_column, dropna=False)[y_column]
             .agg(aggregation)
@@ -3117,7 +3153,11 @@ def _generate_chart(state: AgentState, action: ReActAction) -> dict:
         value=f"已生成 {spec.chart_type} 图，共 {len(chart_rows)} 个数据点。",
         intermediate_steps=_plan_steps(spec, len(frame))
         + [f"chart: {spec.chart_type}; x={x_column}; y={y_column}"],
-        cited_cells=_citations_from_frame(table.table_id, source_rows, y_column),
+        cited_cells=_citations_from_frame(
+            table.table_id,
+            source_rows,
+            x_column if is_count_chart else y_column,
+        ),
         success=True,
         trace=[
             AgentTraceStep(

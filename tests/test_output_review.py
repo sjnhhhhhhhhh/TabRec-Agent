@@ -55,6 +55,33 @@ def test_output_repair_preserves_the_last_valid_plan():
     assert repaired["explorer_observations"] == []
 
 
+def test_clarification_result_passes_review_without_execution_repair():
+    result = review_output(
+        {
+            "input": InputPayload(
+                user_query="各省份有多少栋建筑？",
+                index_name="mock_excel_index",
+            ),
+            "config": MainAgentConfig(enable_llm_review=False),
+            "retrieval_hits": [object()],
+            "query_spec": QuerySpec(operation="visualize"),
+            "compute_result": ComputeResult(
+                value="源表没有省份字段，请补充。",
+                success=False,
+                error="clarification_required",
+            ),
+            "final_answer": FinalAnswer(
+                answer="源表没有省份字段，请补充后再生成图表。",
+                confidence=0.9,
+            ),
+            "tool_observations": [],
+            "review_step": 1,
+        }
+    )
+
+    assert result["artifact_review"].passed is True
+
+
 def test_output_repair_preserves_raw_workbook_observations():
     raw = ToolObservation(
         tool_name="inspect_region",
@@ -333,6 +360,145 @@ def test_output_review_rejects_chart_using_wrong_explicit_metric():
     assert result["artifact_review"].passed is False
     assert result["artifact_review"].repair_target == "plan"
     assert "楼高" in result["artifact_review"].reason
+
+
+def test_output_review_rejects_sum_relabelled_as_building_count():
+    state = {
+        "input": InputPayload(
+            user_query="各城市分别有多少栋超高层建筑？画柱状图",
+            index_name="mock_excel_index",
+        ),
+        "config": MainAgentConfig(enable_llm_review=False),
+        "retrieval_hits": [object()],
+        "retrieved_tables": [_table()],
+        "query_spec": QuerySpec(operation="visualize"),
+        "compute_result": ComputeResult(value="chart", success=True),
+        "final_answer": FinalAnswer(answer="已生成图表。", confidence=0.9),
+        "tool_observations": [
+            ToolObservation(
+                tool_name="generate_chart",
+                success=True,
+                message="chart",
+                data={
+                    "chart_type": "bar",
+                    "x_column": "城市",
+                    "y_column": "楼高",
+                    "x_axis_label": "城市",
+                    "y_axis_label": "数量（栋）",
+                    "title": "各城市建筑数量",
+                    "aggregation": "sum",
+                    "rows": [{"城市": "上海", "楼高": 620}],
+                },
+            )
+        ],
+        "review_step": 1,
+    }
+
+    result = review_output(state)
+
+    assert result["artifact_review"].passed is False
+    assert "没有执行分组计数" in result["artifact_review"].reason
+
+
+def test_output_review_rejects_city_and_building_names_as_provinces():
+    table = TableIR(
+        table_id="buildings",
+        workbook_id="buildings.xlsx",
+        sheet_id="Sheet1",
+        sheet_name="Sheet1",
+        cell_range="A1:B3",
+        columns=["项目名称", "建筑高度"],
+        rows=[
+            {"项目名称": "上海中心", "建筑高度": 632},
+            {"项目名称": "中信广场（广州）", "建筑高度": 391},
+        ],
+    )
+    state = {
+        "input": InputPayload(
+            user_query="全国超高层建筑各省份有多少栋？画柱状图",
+            index_name="mock_excel_index",
+        ),
+        "config": MainAgentConfig(enable_llm_review=False),
+        "retrieval_hits": [object()],
+        "retrieved_tables": [table],
+        "query_spec": QuerySpec(operation="visualize"),
+        "compute_result": ComputeResult(value="chart", success=True),
+        "final_answer": FinalAnswer(answer="已生成图表。", confidence=0.9),
+        "tool_observations": [
+            ToolObservation(
+                tool_name="generate_chart",
+                success=True,
+                message="chart",
+                data={
+                    "chart_type": "bar",
+                    "x_column": "province",
+                    "y_column": "count",
+                    "x_axis_label": "省份",
+                    "y_axis_label": "数量（栋）",
+                    "title": "各省份建筑数量",
+                    "aggregation": "count",
+                    "rows": [
+                        {"province": "上海", "count": 1},
+                        {"province": "广州", "count": 1},
+                    ],
+                },
+            )
+        ],
+        "review_step": 1,
+    }
+
+    result = review_output(state)
+
+    assert result["artifact_review"].passed is False
+    assert "源表没有可验证的省份字段" in result["artifact_review"].reason
+
+
+def test_failed_chart_is_removed_when_review_repair_limit_is_reached():
+    chart = ToolObservation(
+        tool_name="generate_chart",
+        success=True,
+        message="invalid chart",
+        data={
+            "chart_type": "bar",
+            "x_column": "项目名称",
+            "y_column": "count",
+            "x_axis_label": "省份",
+            "y_axis_label": "数量（栋）",
+            "title": "各省份建筑数量",
+            "aggregation": "count",
+            "rows": [{"项目名称": "中信广场（广州）", "count": 1}],
+        },
+    )
+    result = review_output(
+        {
+            "input": InputPayload(
+                user_query="各省份有多少栋超高层建筑？画柱状图",
+                index_name="mock_excel_index",
+            ),
+            "config": MainAgentConfig(enable_llm_review=False),
+            "retrieval_hits": [object()],
+            "retrieved_tables": [
+                TableIR(
+                    table_id="buildings",
+                    workbook_id="buildings.xlsx",
+                    sheet_id="Sheet1",
+                    sheet_name="Sheet1",
+                    cell_range="A1:B2",
+                    columns=["项目名称", "建筑高度"],
+                    rows=[{"项目名称": "中信广场（广州）", "建筑高度": 391}],
+                )
+            ],
+            "query_spec": QuerySpec(operation="visualize"),
+            "compute_result": ComputeResult(value="chart", success=True),
+            "final_answer": FinalAnswer(answer="已生成图表。", confidence=0.9),
+            "tool_observations": [chart],
+            "review_step": 2,
+        }
+    )
+
+    assert result["artifact_review"].passed is False
+    assert result["tool_observations"] == []
+    assert "无法可靠生成" in result["final_answer"].answer
 
 
 def test_output_review_rejects_generic_evidence_columns():
