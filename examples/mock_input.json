@@ -1,0 +1,5 @@
+{
+  "user_query": "2024 年营收同比增长多少？",
+  "top_k": 3,
+  "index_name": "mock_excel_index"
+}

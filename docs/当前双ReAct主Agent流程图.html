@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TabRec Agent 当前双 ReAct 流程图</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172033;
+      --muted: #667085;
+      --line: #dbe3ef;
+      --surface: #ffffff;
+      --page: #f5f7fb;
+      --stable: #2563eb;
+      --explore: #ea580c;
+      --review: #059669;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--page);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+    }
+
+    main {
+      width: min(1520px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 32px 0 48px;
+    }
+
+    header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 22px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      line-height: 1.25;
+      letter-spacing: 0;
+    }
+
+    header p,
+    .note {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.7;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding-bottom: 4px;
+      color: #475467;
+      font-size: 13px;
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+
+    .legend i {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: currentColor;
+    }
+
+    .stable {
+      color: var(--stable);
+    }
+
+    .explore {
+      color: var(--explore);
+    }
+
+    .review {
+      color: var(--review);
+    }
+
+    section {
+      margin-top: 18px;
+      padding: 22px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: auto;
+    }
+
+    h2 {
+      margin: 0 0 6px;
+      font-size: 19px;
+      letter-spacing: 0;
+    }
+
+    .mermaid {
+      min-width: 1260px;
+      margin: 18px 0 0;
+    }
+
+    .compact .mermaid {
+      min-width: 1120px;
+    }
+
+    .callouts {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+
+    .callout {
+      padding: 14px 16px;
+      border-left: 3px solid var(--stable);
+      background: #f8fafc;
+    }
+
+    .callout:nth-child(2) {
+      border-left-color: var(--explore);
+    }
+
+    .callout:nth-child(3) {
+      border-left-color: var(--review);
+    }
+
+    .callout strong {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 14px;
+    }
+
+    .callout p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    @media (max-width: 900px) {
+      main {
+        width: min(100% - 24px, 1520px);
+        padding-top: 20px;
+      }
+
+      header {
+        align-items: flex-start;
+        flex-direction: column;
+      }
+
+      .callouts {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>TabRec Agent 当前主流程</h1>
+        <p>稳定 pipeline 保证简单任务下限，数据探索 ReAct 和结果审查 ReAct 处理不确定性。</p>
+      </div>
+      <div class="legend" aria-label="颜色说明">
+        <span class="stable"><i></i>稳定执行主路径</span>
+        <span class="explore"><i></i>数据探索 ReAct</span>
+        <span class="review"><i></i>结果审查 ReAct</span>
+      </div>
+    </header>
+
+    <section>
+      <h2>详细流程</h2>
+      <p class="note">本图从 RAG 返回候选表开始，不展开 embedding、BM25、rerank 等检索内部实现。</p>
+      <pre class="mermaid">
+flowchart TD
+    start(["用户问题"])
+    retrieve["RAG 召回候选表&lt;br/&gt;RetrievalHit + TableCard + TableIR"]
+    has_hit{"是否有候选表？"}
+    no_hit["返回未召回提示"]
+    route["任务路由&lt;br/&gt;lookup / calculate / visualize / compare / summarize"]
+    planner["分任务 Planner&lt;br/&gt;生成结构化 QuerySpec"]
+    plan_ok{"计划完整且&lt;br/&gt;置信度足够？"}
+
+    subgraph stable_path["稳定执行主路径"]
+        executor["确定性 pandas Executor&lt;br/&gt;筛选 / 聚合 / 排序 / Top-K / Chart Spec"]
+        verify["执行校验&lt;br/&gt;结果状态 + 引用单元格"]
+        synthesize["Answer Synthesizer&lt;br/&gt;直接回答用户问题"]
+    end
+
+    subgraph explore_loop["局部 ReAct ①：数据探索"]
+        decide["根据 Observation&lt;br/&gt;选择下一动作"]
+        inspect["inspect_table&lt;br/&gt;查看表头、样例行和解析信息"]
+        search["search_cells&lt;br/&gt;在 Top-K 候选表中搜索实体和值"]
+        replan["replan&lt;br/&gt;结合 Observation 修订 QuerySpec"]
+        evidence_ok{"证据和计划&lt;br/&gt;是否充分？"}
+        clarify["ask_clarification&lt;br/&gt;向用户补充提问"]
+    end
+
+    subgraph review_loop["局部 ReAct ②：结果审查"]
+        review["规则检查 + qwen-plus 语义审查"]
+        inspect_answer["检查最终答案&lt;br/&gt;是否直接回答问题"]
+        inspect_evidence["检查证据表&lt;br/&gt;列名、行数、引用一致性"]
+        inspect_chart["检查 Chart Spec&lt;br/&gt;标题、横轴、纵轴、数值字段"]
+        output_ok{"交付物是否合格？"}
+        repair_kind{"错误属于哪一层？"}
+        answer_repair["仅重新合成答案"]
+        plan_repair["携带审查反馈&lt;br/&gt;重新 Planner + Executor"]
+        review_limit["达到 2 次修复上限&lt;br/&gt;降低置信度并附 warning"]
+    end
+
+    final(["最终答案 + 证据 + Chart.js 图表"])
+
+    start --> retrieve --> has_hit
+    has_hit -->|"否"| no_hit
+    has_hit -->|"是"| route --> planner --> plan_ok
+
+    plan_ok -->|"是"| executor
+    plan_ok -->|"否"| decide
+
+    decide --> inspect
+    decide --> search
+    decide --> replan
+    inspect --> evidence_ok
+    search --> evidence_ok
+    replan --> evidence_ok
+    evidence_ok -->|"否，且未达 6 步"| decide
+    evidence_ok -->|"需要用户补充"| clarify --> synthesize
+    evidence_ok -->|"是"| executor
+
+    executor --> verify
+    verify -->|"执行失败，可继续探索"| decide
+    verify -->|"通过"| synthesize
+
+    synthesize --> review
+    review --> inspect_answer
+    review --> inspect_evidence
+    review --> inspect_chart
+    inspect_answer --> output_ok
+    inspect_evidence --> output_ok
+    inspect_chart --> output_ok
+
+    output_ok -->|"通过"| final
+    output_ok -->|"不通过"| repair_kind
+    repair_kind -->|"仅答案表达问题"| answer_repair --> synthesize
+    repair_kind -->|"计划、证据或图表错误"| plan_repair --> planner
+    repair_kind -->|"原始证据不足"| decide
+    repair_kind -->|"达到修复上限"| review_limit --> final
+    no_hit --> final
+
+    classDef terminal fill:#f8fafc,stroke:#344054,stroke-width:2px,color:#172033;
+    classDef stable fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#172033;
+    classDef explore fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#172033;
+    classDef review fill:#ecfdf3,stroke:#059669,stroke-width:2px,color:#172033;
+    classDef decision fill:#fffbea,stroke:#ca8a04,stroke-width:2px,color:#172033;
+    classDef neutral fill:#ffffff,stroke:#64748b,stroke-width:1.5px,color:#172033;
+
+    class start,final terminal;
+    class executor,verify,synthesize stable;
+    class decide,inspect,search,replan,evidence_ok,clarify explore;
+    class review,inspect_answer,inspect_evidence,inspect_chart,output_ok,repair_kind,answer_repair,plan_repair,review_limit review;
+    class has_hit,plan_ok decision;
+    class retrieve,no_hit,route,planner neutral;
+      </pre>
+
+      <div class="callouts">
+        <div class="callout">
+          <strong>简单问题不强制 ReAct</strong>
+          <p>高置信度 QuerySpec 直接交给确定性 Executor，减少延迟和随机性。</p>
+        </div>
+        <div class="callout">
+          <strong>探索只在证据不足时发生</strong>
+          <p>模型根据真实 Observation 选择 inspect、search 或 replan，最多 6 步。</p>
+        </div>
+        <div class="callout">
+          <strong>生成结果不是终点</strong>
+          <p>答案、证据和图表都要经过审查，错误会按影响范围局部修复。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="compact">
+      <h2>答辩简化版</h2>
+      <p class="note">一句话：工作流保证下限，两个局部 ReAct 分别解决“数据不够”和“结果不好”。</p>
+      <pre class="mermaid">
+flowchart LR
+    q(["用户问题"])
+    rag["RAG 召回&lt;br/&gt;候选 Excel 表"]
+    plan["任务路由 + Planner"]
+    enough{"数据和计划&lt;br/&gt;是否充分？"}
+    explore["数据探索 ReAct&lt;br/&gt;Inspect / Search / Replan"]
+    execute["确定性执行&lt;br/&gt;pandas 工具"]
+    answer["答案 / 证据 / 图表"]
+    quality{"交付物是否合格？"}
+    review["结果审查 ReAct&lt;br/&gt;检查并局部修复"]
+    done(["最终输出"])
+
+    q --> rag --> plan --> enough
+    enough -->|"否"| explore
+    explore --> enough
+    enough -->|"是"| execute --> answer --> quality
+    quality -->|"是"| done
+    quality -->|"否"| review
+    review -->|"表达问题"| answer
+    review -->|"计划或证据问题"| plan
+
+    classDef terminal fill:#f8fafc,stroke:#344054,stroke-width:2px,color:#172033;
+    classDef stable fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#172033;
+    classDef explore fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#172033;
+    classDef review fill:#ecfdf3,stroke:#059669,stroke-width:2px,color:#172033;
+    classDef decision fill:#fffbea,stroke:#ca8a04,stroke-width:2px,color:#172033;
+
+    class q,done terminal;
+    class rag,plan,execute,answer stable;
+    class explore explore;
+    class review review;
+    class enough,quality decision;
+      </pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.16.0/dist/mermaid.esm.min.mjs";
+
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: "base",
+      securityLevel: "loose",
+      themeVariables: {
+        fontFamily: "-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif",
+        fontSize: "15px",
+        lineColor: "#7b8799",
+        primaryTextColor: "#172033",
+        clusterBkg: "#fbfcfe",
+        clusterBorder: "#cbd5e1"
+      },
+      flowchart: {
+        curve: "basis",
+        htmlLabels: true,
+        nodeSpacing: 34,
+        rankSpacing: 42,
+        padding: 12
+      }
+    });
+  </script>
+</body>
+</html>

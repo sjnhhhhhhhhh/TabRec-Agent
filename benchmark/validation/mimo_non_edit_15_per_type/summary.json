@@ -1,0 +1,42 @@
+{
+  "seed": 20260719,
+  "per_type": 15,
+  "total_selected": 75,
+  "categories": {
+    "Visualize": 15,
+    "Reasoning": 15,
+    "Compare": 15,
+    "Calculate": 15,
+    "Lookup": 15
+  },
+  "language_counts": {
+    "chinese": 47,
+    "english": 28
+  },
+  "category_language_counts": {
+    "Visualize": {
+      "chinese": 15
+    },
+    "Reasoning": {
+      "english": 7,
+      "chinese": 8
+    },
+    "Compare": {
+      "chinese": 8,
+      "english": 7
+    },
+    "Calculate": {
+      "english": 7,
+      "chinese": 8
+    },
+    "Lookup": {
+      "english": 7,
+      "chinese": 8
+    }
+  },
+  "skipped": {
+    "edit": 54,
+    "missing_spreadsheet": 2
+  },
+  "selection_rule": "Exclude samples containing Edit. Assign each sample to first matched category in priority Visualize > Reasoning > Compare > Calculate > Lookup to avoid duplicates. Sample 15 per category with fixed seed; non-Visualize categories are balanced 8 Chinese / 7 English when possible."
+}
