@@ -9,6 +9,8 @@ const state = {
   conversations: [],
   activeConversationId: null,
   isStreaming: false,
+  tasks: new Map(),
+  conversationSaveTimer: null,
   view: "home",
   selectedWorkbook: null,
   knowledgeLanguage: "chinese",
@@ -123,7 +125,16 @@ function normalizeConversation(conversation) {
       },
     ];
   }
-  turns = turns.filter((turn) => turn?.question);
+  turns = turns
+    .filter((turn) => turn?.question)
+    .map((turn) => ({
+      ...turn,
+      id: turn.id || makeId("turn"),
+      answer: turn.answer || "",
+      artifacts: Array.isArray(turn.artifacts) ? turn.artifacts : [],
+      status: turn.status === "running" ? "interrupted" : turn.status || "completed",
+      progress: turn.progress || null,
+    }));
   if (!turns.length) return null;
   return {
     ...conversation,
@@ -135,6 +146,11 @@ function normalizeConversation(conversation) {
 
 function saveConversations() {
   localStorage.setItem("tabrec_conversations", JSON.stringify(state.conversations.slice(0, 12)));
+}
+
+function scheduleConversationSave() {
+  window.clearTimeout(state.conversationSaveTimer);
+  state.conversationSaveTimer = window.setTimeout(saveConversations, 250);
 }
 
 function renderConversationList() {
@@ -149,6 +165,9 @@ function renderConversationList() {
   }
 
   state.conversations.forEach((conversation) => {
+    const running = conversation.turns.some((turn) =>
+      ["running", "awaiting_selection"].includes(turn.status),
+    );
     const button = document.createElement("button");
     button.className = `conversation-item ${
       conversation.id === state.activeConversationId ? "active" : ""
@@ -156,7 +175,7 @@ function renderConversationList() {
     button.type = "button";
     button.innerHTML = `
       <strong>${escapeHtml(conversation.title)}</strong>
-      <span>${conversation.mode} · ${conversation.createdAt}</span>
+      <span>${running ? "运行中 · " : ""}${conversation.mode} · ${conversation.createdAt}</span>
     `;
     button.addEventListener("click", () => restoreConversation(conversation.id));
     els.conversationList.appendChild(button);
@@ -171,19 +190,26 @@ function restoreConversation(id) {
   els.empty.hidden = true;
   els.stream.innerHTML = "";
   conversation.turns.forEach((turn) => {
-    addMessage("user", turn.question, "用户问题");
-    const content = addMessage("assistant", turn.answer, "TabRec Agent");
+    addMessage("user", turn.question, "用户问题", `${turn.id}-user`);
+    const label = turn.status === "running" ? "TabRec Agent · 流式输出" : "TabRec Agent";
+    const content = addMessage("assistant", turn.answer, label, turn.id);
+    if (turn.status === "running") appendCursor(content);
+    if (turn.status === "interrupted" && !turn.answer) {
+      content.innerHTML = renderMarkdown("任务因页面刷新而中断，请重新发送。 ");
+    }
     renderArtifacts(turn.artifacts || [], content);
   });
-  resetProgress();
+  restoreConversationProgress(conversation);
   renderConversationList();
+  renderPendingSelection(id);
   els.stream.scrollTop = els.stream.scrollHeight;
 }
 
-function addMessage(role, content, label) {
+function addMessage(role, content, label, turnId = null) {
   els.empty.hidden = true;
   const node = els.template.content.firstElementChild.cloneNode(true);
   node.classList.add(role);
+  if (turnId) node.dataset.turnId = turnId;
   node.querySelector(".message-meta").textContent = label;
   const contentNode = node.querySelector(".message-content");
   if (role === "assistant") {
@@ -196,12 +222,19 @@ function addMessage(role, content, label) {
   return contentNode;
 }
 
-function addStreamingMessage() {
-  const content = addMessage("assistant", "", "TabRec Agent · 流式输出");
+function appendCursor(content) {
+  content.querySelector(".cursor")?.remove();
   const cursor = document.createElement("span");
   cursor.className = "cursor";
   content.appendChild(cursor);
-  return { content, cursor };
+  return cursor;
+}
+
+function turnContent(turnId) {
+  const node = [...els.stream.querySelectorAll(".message")].find(
+    (item) => item.dataset.turnId === turnId,
+  );
+  return node?.querySelector(".message-content") || null;
 }
 
 function setProgress(index, detail = "", elapsedMs = null, node = "") {
@@ -228,6 +261,104 @@ function resetProgress() {
     if (status) status.textContent = "等待";
   });
   els.progressStatus.textContent = "等待任务";
+}
+
+function restoreConversationProgress(conversation) {
+  const latestTurn = conversation.turns.at(-1);
+  if (!latestTurn?.progress) {
+    resetProgress();
+    return;
+  }
+  if (latestTurn.status === "completed") {
+    setProgress(4, "任务完成", latestTurn.progress.elapsedMs, "complete");
+    return;
+  }
+  if (latestTurn.status === "error" || latestTurn.status === "interrupted") {
+    resetProgress();
+    els.progressStatus.textContent = latestTurn.status === "error" ? "任务失败" : "任务已中断";
+    return;
+  }
+  setProgress(
+    latestTurn.progress.index ?? 0,
+    latestTurn.progress.detail,
+    latestTurn.progress.elapsedMs,
+    latestTurn.progress.node,
+  );
+}
+
+function findConversation(conversationId) {
+  return state.conversations.find((conversation) => conversation.id === conversationId) || null;
+}
+
+function findTurn(conversationId, turnId) {
+  return findConversation(conversationId)?.turns.find((turn) => turn.id === turnId) || null;
+}
+
+function updateTurn(conversationId, turnId, patch) {
+  const turn = findTurn(conversationId, turnId);
+  if (!turn) return null;
+  Object.assign(turn, patch);
+  const conversation = findConversation(conversationId);
+  if (conversation) conversation.updatedDate = new Date().toISOString();
+  scheduleConversationSave();
+  return turn;
+}
+
+function activeTurnContent(conversationId, turnId) {
+  if (state.activeConversationId !== conversationId) return null;
+  return turnContent(turnId);
+}
+
+function beginConversationTurn(question) {
+  const now = new Date();
+  const sourceConversation = findConversation(state.activeConversationId);
+  const history = conversationHistory(sourceConversation);
+  const contexts = conversationContexts(sourceConversation);
+  const turn = {
+    id: makeId("turn"),
+    question,
+    answer: "",
+    artifacts: [],
+    context: null,
+    status: "running",
+    progress: { index: 0, detail: "正在提交问题", elapsedMs: null, node: "start" },
+    createdDate: now.toISOString(),
+  };
+
+  let conversation;
+  if (sourceConversation) {
+    sourceConversation.turns.push(turn);
+    sourceConversation.mode = state.mode;
+    sourceConversation.createdAt = now.toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    sourceConversation.updatedDate = now.toISOString();
+    state.conversations = [
+      sourceConversation,
+      ...state.conversations.filter((item) => item.id !== sourceConversation.id),
+    ].slice(0, 12);
+    conversation = sourceConversation;
+  } else {
+    conversation = {
+      id: makeId("conv"),
+      title: question.length > 26 ? `${question.slice(0, 26)}...` : question,
+      turns: [turn],
+      mode: state.mode,
+      createdAt: now.toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      createdDate: now.toISOString(),
+      updatedDate: now.toISOString(),
+    };
+    state.conversations = [conversation, ...state.conversations].slice(0, 12);
+  }
+
+  state.activeConversationId = conversation.id;
+  saveConversations();
+  renderConversationList();
+  return { conversationId: conversation.id, turnId: turn.id, history, contexts };
 }
 
 function clearArtifacts() {
@@ -855,25 +986,23 @@ async function* sendQuestionWithMock(question) {
 async function handleQuestion(question) {
   if (!question.trim() || state.isStreaming) return;
 
+  const job = beginConversationTurn(question);
   state.isStreaming = true;
   els.submit.disabled = true;
   els.input.value = "";
   autosizeInput();
-  clearArtifacts();
-  addMessage("user", question, "用户问题");
-
-  const streamMessage = addStreamingMessage();
-  const { content } = streamMessage;
-  let cursor = streamMessage.cursor;
+  restoreConversation(job.conversationId);
   let answer = "";
   let artifacts = [];
   let turnContext = null;
   let continuation = null;
   const conversation = {
-    id: state.activeConversationId,
-    history: activeConversationHistory(),
-    contexts: activeConversationContexts(),
+    id: job.conversationId,
+    history: job.history,
+    contexts: job.contexts,
   };
+  const task = { ...job, pendingSelection: null };
+  state.tasks.set(job.conversationId, task);
 
   try {
     while (true) {
@@ -881,63 +1010,131 @@ async function handleQuestion(question) {
       const events = await sendQuestion(question, continuation, conversation);
       for await (const event of events) {
         if (event.type === "progress") {
-          setProgress(event.index, event.detail, event.elapsed_ms, event.node);
+          const progress = {
+            index: event.index,
+            detail: event.detail || "任务运行中",
+            elapsedMs: event.elapsed_ms ?? null,
+            node: event.node || "",
+          };
+          updateTurn(job.conversationId, job.turnId, { progress, status: "running" });
+          if (state.activeConversationId === job.conversationId) {
+            setProgress(progress.index, progress.detail, progress.elapsedMs, progress.node);
+          }
         }
         if (event.type === "delta") {
           answer += event.text;
-          content.innerHTML = renderMarkdown(answer);
-          content.appendChild(cursor);
-          els.stream.scrollTop = els.stream.scrollHeight;
+          updateTurn(job.conversationId, job.turnId, { answer });
+          const content = activeTurnContent(job.conversationId, job.turnId);
+          if (content) {
+            content.innerHTML = renderMarkdown(answer);
+            appendCursor(content);
+            els.stream.scrollTop = els.stream.scrollHeight;
+          }
         }
         if (event.type === "artifacts") {
           artifacts = event.artifacts;
-          renderArtifacts(artifacts, content);
+          updateTurn(job.conversationId, job.turnId, { artifacts });
+          const content = activeTurnContent(job.conversationId, job.turnId);
+          if (content) renderArtifacts(artifacts, content);
         }
         if (event.type === "turn_context") {
           turnContext = event.context;
+          updateTurn(job.conversationId, job.turnId, { context: turnContext });
         }
         if (event.type === "clarification") {
           clarification = event;
           artifacts = retrievalToArtifacts(event.retrieval);
-          renderArtifacts(artifacts, content);
+          updateTurn(job.conversationId, job.turnId, {
+            artifacts,
+            status: "awaiting_selection",
+          });
+          const content = activeTurnContent(job.conversationId, job.turnId);
+          if (content) renderArtifacts(artifacts, content);
         }
         if (event.type === "done" && event.status !== "awaiting_selection") {
-          setProgress(4, "任务完成", event.elapsed_ms, "complete");
+          const progress = {
+            index: 4,
+            detail: "任务完成",
+            elapsedMs: event.elapsed_ms ?? null,
+            node: "complete",
+          };
+          updateTurn(job.conversationId, job.turnId, { progress });
+          if (state.activeConversationId === job.conversationId) {
+            setProgress(4, "任务完成", event.elapsed_ms, "complete");
+          }
         }
       }
 
       if (!clarification) break;
-      cursor.remove();
-      const selection = await renderTableDisambiguation(content, clarification);
+      const selection = await waitForTableSelection(task, clarification);
       continuation = {
         requestId: clarification.request_id,
         selectedTableId: selection.tableId,
       };
-      content.innerHTML = `
-        <div class="selection-confirmed">
-          <span>已选择</span>
-          <strong>${escapeHtml(selection.label)}</strong>
-          <small>从已暂停的位置继续，不会重新检索。</small>
-        </div>
-      `;
-      cursor = document.createElement("span");
-      cursor.className = "cursor";
-      content.appendChild(cursor);
-      setProgress(1, "已确认数据来源，正在继续理解与规划", null, "resume");
+      updateTurn(job.conversationId, job.turnId, { status: "running" });
+      const content = activeTurnContent(job.conversationId, job.turnId);
+      if (content) {
+        content.innerHTML = selectionConfirmationMarkup(selection);
+        appendCursor(content);
+        setProgress(1, "已确认数据来源，正在继续理解与规划", null, "resume");
+      }
     }
   } catch (error) {
     answer = `接口暂不可用：${error.message}`;
-    content.innerHTML = renderMarkdown(answer);
+    updateTurn(job.conversationId, job.turnId, { answer, status: "error" });
+    const content = activeTurnContent(job.conversationId, job.turnId);
+    if (content) content.innerHTML = renderMarkdown(answer);
   } finally {
-    cursor.remove();
+    const currentTurn = findTurn(job.conversationId, job.turnId);
+    const finalStatus = currentTurn?.status === "error" ? "error" : "completed";
+    updateTurn(job.conversationId, job.turnId, {
+      answer,
+      artifacts,
+      context: turnContext,
+      status: finalStatus,
+    });
+    activeTurnContent(job.conversationId, job.turnId)?.querySelector(".cursor")?.remove();
+    state.tasks.delete(job.conversationId);
     state.isStreaming = false;
     els.submit.disabled = false;
-    saveConversation(question, answer, artifacts, turnContext);
+    saveConversations();
+    renderConversationList();
     els.input.focus();
   }
 }
 
-function renderTableDisambiguation(content, clarification) {
+function selectionConfirmationMarkup(selection) {
+  return `
+    <div class="selection-confirmed">
+      <span>已选择</span>
+      <strong>${escapeHtml(selection.label)}</strong>
+      <small>从已暂停的位置继续，不会重新检索。</small>
+    </div>
+  `;
+}
+
+function waitForTableSelection(task, clarification) {
+  return new Promise((resolve) => {
+    task.pendingSelection = { clarification, resolve, settled: false };
+    renderPendingSelection(task.conversationId);
+  });
+}
+
+function renderPendingSelection(conversationId) {
+  const task = state.tasks.get(conversationId);
+  const pending = task?.pendingSelection;
+  if (!pending || pending.settled || state.activeConversationId !== conversationId) return;
+  const content = activeTurnContent(conversationId, task.turnId);
+  if (!content) return;
+  renderTableDisambiguation(content, pending.clarification, (selection) => {
+    if (pending.settled) return;
+    pending.settled = true;
+    task.pendingSelection = null;
+    pending.resolve(selection);
+  });
+}
+
+function renderTableDisambiguation(content, clarification, onSelect) {
   const candidates = Array.isArray(clarification.candidates)
     ? clarification.candidates
     : [];
@@ -955,15 +1152,14 @@ function renderTableDisambiguation(content, clarification) {
   `;
   const list = panel.querySelector(".table-choice-list");
 
-  return new Promise((resolve) => {
-    const choose = (tableId, label) => {
-      panel.querySelectorAll("button").forEach((button) => {
-        button.disabled = true;
-      });
-      resolve({ tableId, label });
-    };
+  const choose = (tableId, label) => {
+    panel.querySelectorAll("button").forEach((button) => {
+      button.disabled = true;
+    });
+    onSelect({ tableId, label });
+  };
 
-    candidates.forEach((candidate, index) => {
+  candidates.forEach((candidate, index) => {
       const workbook = displayWorkbookName(candidate.workbook_id) || "未命名工作簿";
       const sheet = candidate.sheet_name || "未命名 Sheet";
       const columns = (candidate.columns || []).slice(0, 6).join(" · ");
@@ -984,9 +1180,9 @@ function renderTableDisambiguation(content, clarification) {
         choose(candidate.table_id, `${workbook} / ${sheet}`);
       });
       list.appendChild(button);
-    });
+  });
 
-    if (clarification.allow_agent_continue !== false) {
+  if (clarification.allow_agent_continue !== false) {
       const automatic = document.createElement("button");
       automatic.className = "table-choice-auto";
       automatic.type = "button";
@@ -998,67 +1194,16 @@ function renderTableDisambiguation(content, clarification) {
         choose("__agent_continue__", "让 Agent 继续判断");
       });
       list.appendChild(automatic);
-    }
-
-    content.appendChild(panel);
-    els.stream.scrollTop = els.stream.scrollHeight;
-  });
-}
-
-function saveConversation(question, answer, artifacts, context = null) {
-  const now = new Date();
-  const turn = {
-    id: makeId("turn"),
-    question,
-    answer,
-    artifacts,
-    context,
-    createdDate: now.toISOString(),
-  };
-  const existingIndex = state.conversations.findIndex(
-    (conversation) => conversation.id === state.activeConversationId,
-  );
-
-  let item;
-  if (existingIndex >= 0) {
-    item = {
-      ...state.conversations[existingIndex],
-      turns: [...state.conversations[existingIndex].turns, turn],
-      mode: state.mode,
-      createdAt: now.toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      updatedDate: now.toISOString(),
-    };
-    state.conversations.splice(existingIndex, 1);
-  } else {
-    item = {
-      id: makeId("conv"),
-      title: question.length > 26 ? `${question.slice(0, 26)}...` : question,
-      turns: [turn],
-      mode: state.mode,
-      createdAt: now.toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      createdDate: now.toISOString(),
-      updatedDate: now.toISOString(),
-    };
   }
 
-  state.activeConversationId = item.id;
-  state.conversations = [item, ...state.conversations].slice(0, 12);
-  saveConversations();
-  renderConversationList();
+  content.appendChild(panel);
+  els.stream.scrollTop = els.stream.scrollHeight;
 }
 
-function activeConversationHistory() {
-  const conversation = state.conversations.find(
-    (item) => item.id === state.activeConversationId,
-  );
+function conversationHistory(conversation) {
   if (!conversation) return [];
   return conversation.turns
+    .filter((turn) => turn.status === "completed")
     .flatMap((turn) => [
       { role: "user", content: turn.question },
       { role: "assistant", content: turn.answer },
@@ -1066,10 +1211,7 @@ function activeConversationHistory() {
     .slice(-8);
 }
 
-function activeConversationContexts() {
-  const conversation = state.conversations.find(
-    (item) => item.id === state.activeConversationId,
-  );
+function conversationContexts(conversation) {
   if (!conversation) return [];
   return conversation.turns
     .map((turn) => turn.context)
