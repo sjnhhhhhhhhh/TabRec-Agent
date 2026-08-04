@@ -1,3 +1,9 @@
+from .answer_agent import answer_agent
+from .langchain_react import (
+    prepare_langchain_retry,
+    run_langchain_react,
+    verify_langchain_react,
+)
 from .build_rag_context import build_rag_context
 from .call_compute_agent import call_compute_agent
 from .direct_compute import direct_compute
@@ -12,11 +18,23 @@ from .orchestration import (
 from .react_loop import execute_react_action, plan_react_action
 from .output_review import prepare_answer_repair, prepare_output_repair, review_output
 from .retrieve_tables import retrieve_tables
+from .resolve_retrieval_ambiguity import resolve_retrieval_ambiguity
+from .source_selector import (
+    profile_source_candidates,
+    resolve_source_selection,
+    route_after_source_selection,
+    select_source_with_react,
+)
+from .resolve_follow_up import resolve_follow_up
 from .route_intent import route_intent
 from .synthesize import synthesize
 from .verify import verify
 
 __all__ = [
+    "answer_agent",
+    "prepare_langchain_retry",
+    "run_langchain_react",
+    "verify_langchain_react",
     "build_rag_context",
     "call_compute_agent",
     "direct_compute",
@@ -32,6 +50,12 @@ __all__ = [
     "prepare_answer_repair",
     "prepare_output_repair",
     "retrieve_tables",
+    "resolve_retrieval_ambiguity",
+    "profile_source_candidates",
+    "select_source_with_react",
+    "route_after_source_selection",
+    "resolve_source_selection",
+    "resolve_follow_up",
     "route_intent",
     "synthesize",
     "verify",

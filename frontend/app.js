@@ -3,9 +3,16 @@ const STREAM_ENDPOINT = "/api/ask/stream";
 const HEALTH_ENDPOINT = "/api/health";
 const KNOWLEDGE_ENDPOINT = "/api/knowledge";
 const KNOWLEDGE_UPLOAD_ENDPOINT = "/api/knowledge/upload";
+const DEFAULT_REACT_ENGINE = "langchain";
+
+function loadReactEngine() {
+  const stored = localStorage.getItem("tabrec_react_engine");
+  return stored === "legacy" ? "legacy" : DEFAULT_REACT_ENGINE;
+}
 
 const state = {
   mode: "react",
+  reactEngine: loadReactEngine(),
   conversations: [],
   activeConversationId: null,
   isStreaming: false,
@@ -42,6 +49,8 @@ const els = {
   progress: [...document.querySelectorAll(".progress-step")],
   progressStatus: document.querySelector("#progressStatus"),
   modeButtons: [...document.querySelectorAll(".mode")],
+  engineControl: document.querySelector("#engineControl"),
+  engineOptions: [...document.querySelectorAll(".engine-option")],
   backendStatus: document.querySelector("#backendStatus"),
   statusDot: document.querySelector(".status-dot"),
   template: document.querySelector("#messageTemplate"),
@@ -598,11 +607,13 @@ function questionRequestBody(question, continuation, conversation) {
     return {
       request_id: continuation.requestId,
       selected_table_id: continuation.selectedTableId,
+      react_engine: state.reactEngine,
     };
   }
   return {
     question,
     mode: state.mode,
+    react_engine: state.reactEngine,
     conversation_id: conversation?.id || null,
     history: conversation?.history || [],
     turn_contexts: conversation?.contexts || [],
@@ -989,6 +1000,9 @@ async function handleQuestion(question) {
   const job = beginConversationTurn(question);
   state.isStreaming = true;
   els.submit.disabled = true;
+  els.engineOptions.forEach((button) => {
+    button.disabled = true;
+  });
   els.input.value = "";
   autosizeInput();
   restoreConversation(job.conversationId);
@@ -1097,6 +1111,9 @@ async function handleQuestion(question) {
     state.tasks.delete(job.conversationId);
     state.isStreaming = false;
     els.submit.disabled = false;
+    els.engineOptions.forEach((button) => {
+      button.disabled = false;
+    });
     saveConversations();
     renderConversationList();
     els.input.focus();
@@ -1344,6 +1361,7 @@ function showView(view) {
   els.homeView.hidden = !home;
   els.mainPanel.classList.toggle("home-active", home);
   els.workspace.hidden = !chat;
+  els.engineControl.hidden = !chat;
   els.knowledgeView.hidden = !knowledge;
   els.homeButton.classList.toggle("active", home);
   els.knowledgeButton.classList.toggle("active", knowledge);
@@ -1785,6 +1803,22 @@ els.loginDemo.addEventListener("click", () => showDemoToast("Demo 暂未接入�
 els.supportDemo.addEventListener("click", () => showDemoToast("谢谢支持，结题以后请给小马加鸡腿。"));
 els.refreshKnowledge.addEventListener("click", loadKnowledgeStatus);
 els.clearInspector?.addEventListener("click", clearArtifacts);
+
+els.engineOptions.forEach((button) => {
+  const selected = button.dataset.engine === state.reactEngine;
+  button.classList.toggle("active", selected);
+  button.setAttribute("aria-pressed", String(selected));
+  button.addEventListener("click", () => {
+    if (state.isStreaming) return;
+    state.reactEngine = button.dataset.engine === "legacy" ? "legacy" : "langchain";
+    localStorage.setItem("tabrec_react_engine", state.reactEngine);
+    els.engineOptions.forEach((item) => {
+      const isSelected = item.dataset.engine === state.reactEngine;
+      item.classList.toggle("active", isSelected);
+      item.setAttribute("aria-pressed", String(isSelected));
+    });
+  });
+});
 
 els.languageOptions.forEach((button) => {
   button.addEventListener("click", () => {

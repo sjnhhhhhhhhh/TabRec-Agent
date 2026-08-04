@@ -1,3 +1,5 @@
+import re
+
 from tabrec_agent.schemas import TaskRoute
 from tabrec_agent.state import AgentState
 
@@ -32,7 +34,6 @@ def route_intent(state: AgentState) -> dict:
         "关联",
         "相关",
         "趋势",
-        "目的",
         "理解",
         "预测",
         "说明什么",
@@ -47,6 +48,11 @@ def route_intent(state: AgentState) -> dict:
         "tell us",
         "main content",
     )
+    analyze_phrases = ("表格目的", "主要目的", "用途", "用来做什么")
+    relative_comparison = bool(
+        re.search(r"比.{1,30}(?:高|低|多|少|增加|减少)", query)
+        and ("百分之" in query or "%" in query or "多少" in query)
+    )
 
     if any(term in query for term in visualize_terms):
         route = TaskRoute(
@@ -56,14 +62,16 @@ def route_intent(state: AgentState) -> dict:
             needs_chart=True,
             needs_calculation=True,
         )
-    elif any(term in query for term in compare_terms):
+    elif relative_comparison or any(term in query for term in compare_terms):
         route = TaskRoute(
             operation="compare",
             confidence=0.78,
             reason="Query asks for a comparison.",
             needs_calculation=True,
         )
-    elif any(term in query for term in analyze_terms):
+    elif any(term in query for term in analyze_terms) or any(
+        phrase in query for phrase in analyze_phrases
+    ):
         route = TaskRoute(
             operation="analyze",
             confidence=0.78,

@@ -5,9 +5,10 @@ from tabrec_agent.state import AgentState
 def build_rag_context(state: AgentState) -> dict:
     # TODO(B): Tune the context format after A/C agree on what the subagent needs.
     input_payload = state["input"]
+    contextual_query = input_payload.contextual_query()
     cards = state.get("retrieved_table_cards", [])
 
-    parts: list[str] = [f"User query: {input_payload.user_query}", "Retrieved tables:"]
+    parts: list[str] = [f"User query: {contextual_query}", "Retrieved tables:"]
     for card in cards:
         parts.append(
             "\n".join(
@@ -24,7 +25,7 @@ def build_rag_context(state: AgentState) -> dict:
 
     return {
         "rag_context": RAGContext(
-            query=input_payload.user_query,
+            query=contextual_query,
             hits=state.get("retrieval_hits", []),
             table_cards=cards,
             context_text="\n".join(parts),

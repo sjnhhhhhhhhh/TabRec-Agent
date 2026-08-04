@@ -276,6 +276,58 @@ button {
   letter-spacing: 0;
 }
 
+.topbar-actions,
+.engine-control {
+  display: flex;
+  align-items: center;
+}
+
+.topbar-actions {
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.engine-control {
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.engine-control[hidden] {
+  display: none;
+}
+
+.engine-switch {
+  display: flex;
+  gap: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 3px;
+}
+
+.engine-option {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 800;
+  transition: color 0.18s ease, background 0.18s ease, opacity 0.18s ease;
+}
+
+.engine-option.active {
+  background: var(--accent);
+  color: white;
+}
+
+.engine-option:disabled {
+  cursor: wait;
+  opacity: 0.62;
+}
+
 .mode-switch {
   display: flex;
   gap: 4px;

@@ -35,6 +35,9 @@ def decide_explorer_action(state: SpreadsheetExplorerState) -> dict:
         return {}
     config = state["config"]
     if state.get("step", 0) >= config.explorer_max_steps:
+        recovery = _max_step_visual_recovery(state)
+        if recovery is not None:
+            return {"pending_action": recovery, "errors": state.get("errors", [])}
         return {"report": _default_report(state, bounded=True)}
 
     if config.planner_provider == "rule":
@@ -119,10 +122,59 @@ def run_spreadsheet_explorer(
         _EXPLORER_APP = build_spreadsheet_explorer_graph()
     result = _EXPLORER_APP.invoke(
         {"request": request, "config": config},
-        config={"recursion_limit": max(12, config.explorer_max_steps * 3 + 4)},
+        config={"recursion_limit": max(16, config.explorer_max_steps * 3 + 10)},
     )
     report = result.get("report") or _default_report(result, bounded=True)
     return report, result.get("observations", []), result.get("errors", [])
+
+
+def _max_step_visual_recovery(
+    state: SpreadsheetExplorerState,
+) -> ExplorerAction | None:
+    """Give the explorer one inspect/render/vision recovery outside its normal budget."""
+
+    config = state["config"]
+    observations = state.get("observations", [])
+    if (
+        not config.enable_visual_exploration
+        or config.explorer_render_max_calls <= 0
+        or not _visual_model_available(config)
+    ):
+        return None
+
+    if not any(item.tool_name == "inspect_region" for item in observations):
+        return ExplorerAction(
+            tool_name="inspect_region",
+            rationale="The normal exploration budget ended; inspect coordinates before the forced render.",
+            args={"table_index": _target_index(state["request"])},
+        )
+
+    render_attempted = any(
+        item.tool_name == "render_region" for item in observations
+    )
+    if (
+        not render_attempted
+        and state.get("render_count", 0) < config.explorer_render_max_calls
+    ):
+        return ExplorerAction(
+            tool_name="render_region",
+            rationale="The normal exploration budget ended without resolution; force one focused render.",
+            args={"table_index": _target_index(state["request"])},
+        )
+
+    render_succeeded = any(
+        item.tool_name == "render_region" and item.success for item in observations
+    )
+    visual_attempted = any(
+        item.tool_name == "visual_inspect" for item in observations
+    )
+    if render_succeeded and not visual_attempted:
+        return ExplorerAction(
+            tool_name="visual_inspect",
+            rationale="Use visual semantics once after the forced max-step render.",
+            args={"table_index": _target_index(state["request"])},
+        )
+    return None
 
 
 def _model_action(state: SpreadsheetExplorerState) -> ExplorerAction:
@@ -170,7 +222,7 @@ def _model_action(state: SpreadsheetExplorerState) -> ExplorerAction:
     ]
     prompt = f"""
 Choose exactly one allowed action. Return JSON only:
-{{"tool_name":"inspect_region|search_cells|render_region|visual_inspect|finish",
+{{"tool_name":"inspect_region|profile_grid|search_cells|render_region|visual_inspect|finish",
   "rationale":"...", "args":{{}}}}
 
 For finish, args must contain an ExplorationReport-shaped object with status,
@@ -178,9 +230,22 @@ recommended_action, target_table_indices, suggested_header_plan,
 suggested_query_spec_patch, premise_conflict, evidence, used_visual_inspection,
 confidence, and reason.
 
+Exploration order:
+1. Inspect the source worksheet's actual used range and axis snapshot.
+2. Infer a coordinate hypothesis: header rows, row-label columns, and data range.
+3. For grid-wide max/min/ranking/comparison tasks, call profile_grid with
+   data_range, row_label_columns, and column_header_rows. The tool, not the
+   model, enumerates and sorts source values.
+4. Finish when coordinate evidence supports a plan. Render only if structure
+   or semantics remain ambiguous, or repeated replans made no progress.
+
 Do not render before at least one structured inspection. Do not call
 visual_inspect before render_region. A render is justified only for layout or
 semantic ambiguity, not merely because a filter returned no rows.
+
+profile_grid args example:
+{{"table_index":0,"data_range":"B2:M16","row_label_columns":["A"],
+  "column_header_rows":[1],"limit":5}}
 
 User question: {request.user_query}
 Current plan: {json.dumps(request.current_query_spec.model_dump() if request.current_query_spec else None, ensure_ascii=False, default=str)}
@@ -192,6 +257,7 @@ Relevant main-agent observations: {json.dumps(main_observations, ensure_ascii=Fa
 Explorer observations: {json.dumps(observations, ensure_ascii=False, default=str)}
 Remaining steps: {config.explorer_max_steps - state.get("step", 0)}
 Remaining renders: {config.explorer_render_max_calls - state.get("render_count", 0)}
+Replan stalled: {_replan_stalled(request)}
 """.strip()
     content = chat_with_qwen(
         [
@@ -222,7 +288,7 @@ def _fallback_action(state: SpreadsheetExplorerState) -> ExplorerAction:
             args={"table_index": _target_index(request)},
         )
 
-    needs_visual = bool(request.parser_issues) or _has_generic_columns(request)
+    needs_visual = _has_structural_uncertainty(request)
     if (
         needs_visual
         and config.enable_visual_exploration
@@ -265,9 +331,8 @@ def _normalize_action(
     state: SpreadsheetExplorerState,
 ) -> ExplorerAction:
     observations = state.get("observations", [])
-    visual_required = (
-        bool(state["request"].parser_issues)
-        or _has_generic_columns(state["request"])
+    visual_required = _has_structural_uncertainty(
+        state["request"]
     ) and state["config"].enable_visual_exploration and _visual_model_available(
         state["config"]
     )
@@ -278,12 +343,35 @@ def _normalize_action(
     visually_inspected = any(
         item.tool_name == "visual_inspect" for item in observations
     )
-    if action.tool_name == "finish" and visual_required and not inspected:
+    if not inspected and action.tool_name != "inspect_region":
         return ExplorerAction(
             tool_name="inspect_region",
-            rationale="Structured inspection is required before resolving parser uncertainty.",
+            rationale="Inspect the source used range and coordinate axes before any conclusion.",
             args={"table_index": _target_index(state["request"])},
         )
+    if action.tool_name == "inspect_region" and inspected:
+        requested_range = str(action.args.get("range") or "").strip()
+        previous_ranges = {
+            str(item.data.get("range") or "").strip()
+            for item in observations
+            if item.tool_name == "inspect_region" and item.success
+        }
+        repeated_range = not requested_range or requested_range in previous_ranges
+        if repeated_range and visual_required and not rendered:
+            return ExplorerAction(
+                tool_name="render_region",
+                rationale=(
+                    "The same structured region was already inspected; render once "
+                    "instead of repeating a no-progress inspection."
+                ),
+                args={"table_index": _target_index(state["request"])},
+            )
+        if repeated_range:
+            return ExplorerAction(
+                tool_name="finish",
+                rationale="The same region was already inspected without new evidence.",
+                args=_default_report(state).model_dump(),
+            )
     if action.tool_name == "finish" and visual_required and inspected:
         if (
             not rendered
@@ -334,9 +422,29 @@ def _report_from_finish(
     state: SpreadsheetExplorerState,
 ) -> ExplorationReport:
     try:
-        return ExplorationReport.model_validate(action.args)
+        report = ExplorationReport.model_validate(action.args)
     except Exception:  # noqa: BLE001
         return _default_report(state)
+    profile = next(
+        (
+            item
+            for item in reversed(state.get("observations", []))
+            if item.tool_name == "profile_grid" and item.success
+        ),
+        None,
+    )
+    updates: dict[str, Any] = {}
+    if profile and not report.suggested_header_plan:
+        updates["suggested_header_plan"] = profile.data.get("structure_plan")
+    if profile and not report.evidence:
+        updates["evidence"] = [
+            {
+                "source": "profile_grid",
+                "finding": profile.message,
+                "data": _truncate(profile.data, 2400),
+            }
+        ]
+    return report.model_copy(update=updates) if updates else report
 
 
 def _report_from_visual(
@@ -418,6 +526,39 @@ def _has_generic_columns(request: ExplorationRequest) -> bool:
         if table.columns and generic / len(table.columns) >= 0.5:
             return True
     return False
+
+
+def _has_structural_uncertainty(request: ExplorationRequest) -> bool:
+    return bool(
+        request.parser_issues
+        or _has_generic_columns(request)
+        or _replan_stalled(request)
+    )
+
+
+def _replan_stalled(request: ExplorationRequest) -> bool:
+    replans = [
+        item
+        for item in request.previous_observations[-8:]
+        if item.tool_name == "replan" and item.success
+    ]
+    if len(replans) < 2:
+        return False
+    recent = replans[-2:]
+    if all(bool(item.data.get("preserved_previous_plan")) for item in recent):
+        return True
+    signatures = []
+    for item in recent:
+        spec = item.data.get("query_spec")
+        if not isinstance(spec, dict):
+            return False
+        comparable = {
+            key: value
+            for key, value in spec.items()
+            if key not in {"confidence", "validation_issues"}
+        }
+        signatures.append(json.dumps(comparable, sort_keys=True, default=str))
+    return len(set(signatures)) == 1
 
 
 def _visual_model_available(config: MainAgentConfig) -> bool:

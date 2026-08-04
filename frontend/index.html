@@ -56,10 +56,19 @@
             <p class="eyebrow" id="topbarEyebrow">Table Retrieval + Agent Analysis</p>
             <h2 id="topbarTitle">面向企业 Excel 知识库的问答、计算与可视化</h2>
           </div>
-          <div class="mode-switch" aria-label="页面视图">
-            <button class="mode active" id="homeTopButton" type="button">总览</button>
-            <button class="mode" id="chatViewButton" type="button">问答</button>
-            <button class="mode" id="knowledgeTopButton" type="button">知识库</button>
+          <div class="topbar-actions">
+            <div class="engine-control" id="engineControl" hidden>
+              <span>执行内核</span>
+              <div class="engine-switch" aria-label="Agent 执行内核">
+                <button class="engine-option active" data-engine="langchain" type="button" aria-pressed="true" title="完整工具驱动的 ReAct 主循环，适合复杂任务">Pro</button>
+                <button class="engine-option" data-engine="legacy" type="button" aria-pressed="false" title="QuerySpec 与 Planner 稳定执行链路，适合简单任务">Fast</button>
+              </div>
+            </div>
+            <div class="mode-switch" aria-label="页面视图">
+              <button class="mode active" id="homeTopButton" type="button">总览</button>
+              <button class="mode" id="chatViewButton" type="button">问答</button>
+              <button class="mode" id="knowledgeTopButton" type="button">知识库</button>
+            </div>
           </div>
         </header>
 

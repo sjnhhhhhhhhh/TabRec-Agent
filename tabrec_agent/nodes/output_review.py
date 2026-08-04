@@ -17,13 +17,17 @@ def review_output(state: AgentState) -> dict:
     config = state.get("config")
     is_mock = state["input"].index_name.startswith("mock")
 
-    deterministic_total = _is_deterministic_numeric_total(state)
+    deterministic_result = (
+        _is_deterministic_numeric_total(state)
+        or _is_deterministic_period_comparison(state)
+        or _is_deterministic_sandbox_chart(state)
+    )
     if (
         not issues
         and config
         and config.enable_llm_review
         and not is_mock
-        and not deterministic_total
+        and not deterministic_result
     ):
         try:
             llm_review = _llm_review(state)
@@ -42,12 +46,28 @@ def review_output(state: AgentState) -> dict:
             ]
 
     max_steps = config.output_review_max_steps if config else 2
-    reached_limit = state.get("review_step", 0) >= max_steps
+    review_step = state.get("review_step", 0)
+    late_entity_repair = bool(
+        issues
+        and review_step == max_steps
+        and any(re.search(r"重复源记录|duplicate source", issue, re.I) for issue in issues)
+    )
+    reached_limit = review_step >= max_steps and not late_entity_repair
     if issues and reached_limit:
         final = state.get("final_answer")
+        spec = state.get("query_spec")
+        visual_failure = bool(spec and spec.operation == "visualize")
         if final is not None:
+            answer = final.answer
+            if visual_failure:
+                answer = (
+                    "当前无法可靠生成这张图表："
+                    + "；".join(issues)
+                    + "。请补充包含所需分组维度的表格字段后再试。"
+                )
             final = final.model_copy(
                 update={
+                    "answer": answer,
                     "warnings": [
                         *final.warnings,
                         "输出审查达到修复上限：" + "；".join(issues),
@@ -64,6 +84,11 @@ def review_output(state: AgentState) -> dict:
                 reviewer=reviewer,
             ),
             "final_answer": final,
+            "tool_observations": [
+                item
+                for item in state.get("tool_observations", [])
+                if not (visual_failure and item.tool_name == "generate_chart")
+            ],
             "errors": errors,
         }
 
@@ -81,10 +106,37 @@ def prepare_output_repair(state: AgentState) -> dict:
     """Clear only execution artifacts so the planner can repair the failed output."""
 
     review = state["artifact_review"]
+    spec = state.get("query_spec")
+    preserve_visual_context = bool(spec and spec.operation == "visualize")
     preserved_observations = [
         item
         for item in state.get("tool_observations", [])
-        if item.tool_name in {"inspect_table", "search_cells", "profile_table"}
+        if item.tool_name
+        in {
+            "inspect_table",
+            "inspect_region",
+            "search_cells",
+            "profile_grid",
+            "render_region",
+            "visual_inspect",
+            "profile_table",
+            "derive_dimension",
+        }
+        or (
+            preserve_visual_context
+            and (
+                (
+                    item.tool_name
+                    in {
+                        "execute_table_plan",
+                        "run_calculation",
+                        "run_pandas_sandbox",
+                    }
+                    and item.success
+                )
+                or (item.tool_name == "generate_chart" and not item.success)
+            )
+        )
     ]
     return {
         "repair_feedback": review.reason,
@@ -92,6 +144,8 @@ def prepare_output_repair(state: AgentState) -> dict:
         "verification": None,
         "final_answer": None,
         "pending_action": None,
+        "exploration_report": None,
+        "explorer_observations": [],
         "tool_observations": preserved_observations,
         "route_history": [
             *state.get("route_history", []),
@@ -119,18 +173,23 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
     spec = state.get("query_spec")
     if final is None or not final.answer.strip():
         return ["最终答案为空。"], "answer"
+    if result is not None and result.error == "clarification_required":
+        return [], "none"
     if result is None or not result.success:
         return ["执行结果不可用。"], "explore"
-    if result.error == "clarification_required":
-        return [], "none"
 
     answer = final.answer.strip()
-    if spec and spec.operation == "lookup":
+    observation = _latest_execution_observation(state)
+    data = observation.data if observation else {}
+    sandbox_execution = bool(
+        observation
+        and observation.tool_name == "run_pandas_sandbox"
+        and observation.success
+    )
+    if spec and spec.operation == "lookup" and not sandbox_execution:
         if re.fullmatch(r"找到\s*\d+\s*条符合条件的记录。?", answer):
             return ["Lookup 只返回了记录数量，没有回答用户询问的字段。"], "plan"
 
-    observation = _latest_execution_observation(state)
-    data = observation.data if observation else {}
     if spec and spec.operation == "analyze":
         if observation is None or observation.tool_name not in {
             "analyze_relationship",
@@ -146,7 +205,7 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         or data.get("evidence_rows")
         or []
     )
-    if spec and spec.operation == "lookup":
+    if spec and spec.operation == "lookup" and not sandbox_execution:
         answer_columns = data.get("answer_columns") or spec.answer_columns
         legacy_answer_column = (
             data.get("value_column") or spec.value_column or spec.metric
@@ -216,6 +275,90 @@ def _review_chart(
 
     query = _normalize(state["input"].user_query)
     table = _selected_table(state)
+    if _asks_for_province_chart(state["input"].user_query):
+        province_columns = [
+            column
+            for column in (table.columns if table else [])
+            if re.search(r"省份|省级|所在省|所属省|province", column, re.I)
+        ]
+        derived_province = next(
+            (
+                item
+                for item in reversed(state.get("tool_observations", []))
+                if item.tool_name == "derive_dimension"
+                and item.success
+                and item.data.get("target_dimension") == "省份"
+                and float(item.data.get("coverage") or 0.0) >= 0.8
+            ),
+            None,
+        )
+        if not province_columns and derived_province is None:
+            return [
+                "源表没有可验证的省份字段，不能从项目名称中猜测省份后直接出图。"
+            ], "plan"
+        invalid_labels = [
+            str(row.get(x_column))
+            for row in rows
+            if not _is_province_level_label(row.get(x_column))
+        ]
+        if invalid_labels:
+            return [
+                "省份横轴包含非省级行政区或项目名称："
+                + "、".join(invalid_labels[:6])
+            ], "plan"
+    if _asks_for_count_chart(state["input"].user_query):
+        normalized_y = _normalize(y_column)
+        count_named = bool(
+            re.search(r"count|数量|栋数|记录数|个数|条数", normalized_y, re.I)
+        )
+        if data.get("aggregation") != "count" or not count_named:
+            return [
+                "用户要求统计数量，但图表没有执行分组计数，不能用其他数值字段求和后改名为数量。"
+            ], "plan"
+        plotted_total = sum(
+            _as_number(row.get(y_column)) or 0.0 for row in rows
+        )
+        claimed_totals = [
+            float(value)
+            for value in re.findall(
+                r"(?:共|合计|总计|覆盖)\s*\*{0,2}(\d+(?:\.\d+)?)\s*\*{0,2}\s*(?:栋|个|条|项|家)",
+                state["final_answer"].answer,
+                re.I,
+            )
+        ]
+        if claimed_totals and any(
+            abs(value - plotted_total) > 1e-9 for value in claimed_totals
+        ):
+            return [
+                f"答案正文声称的总数 {claimed_totals[0]:g} 与图表分组总数 "
+                f"{plotted_total:g} 不一致。"
+            ], "answer"
+        derived_dimension = next(
+            (
+                item
+                for item in reversed(state.get("tool_observations", []))
+                if item.tool_name == "derive_dimension" and item.success
+            ),
+            None,
+        )
+        if derived_dimension:
+            source_column = str(derived_dimension.data.get("source_column") or "")
+            source_rows = derived_dimension.data.get("rows") or []
+            source_values = [
+                str(row.get(source_column)).strip()
+                for row in source_rows
+                if row.get(source_column) not in (None, "")
+            ]
+            unique_entities = len(set(source_values))
+            if (
+                source_values
+                and unique_entities < len(source_values)
+                and plotted_total > unique_entities
+            ):
+                return [
+                    f"实体计数包含重复源记录：{len(source_values)} 行中只有 "
+                    f"{unique_entities} 个唯一的 {source_column}；请先按实体键去重再分组计数。"
+                ], "plan"
     generic_leaves = {
         "金额",
         "比例",
@@ -233,6 +376,7 @@ def _review_chart(
         column
         for column in (table.columns if table else [])
         if len(_normalize(_leaf_column(column))) >= 2
+        and not _generic_column(_leaf_column(column))
         and _leaf_column(column) not in generic_leaves
         and _normalize(_leaf_column(column)) in query
     ]
@@ -252,6 +396,35 @@ def _review_chart(
     return [], "none"
 
 
+def _asks_for_count_chart(query: str) -> bool:
+    return bool(
+        re.search(
+            r"多少栋|栋数|数量|多少个|个数|\bcount\b|number\s+of",
+            query,
+            re.I,
+        )
+    )
+
+
+def _asks_for_province_chart(query: str) -> bool:
+    return bool(re.search(r"省份|省级行政区|各省|\bprovinces?\b", query, re.I))
+
+
+def _is_province_level_label(value: Any) -> bool:
+    normalized = re.sub(
+        r"\s+|特别行政区$|维吾尔自治区$|壮族自治区$|回族自治区$|自治区$|省$|市$",
+        "",
+        str(value or ""),
+    )
+    return normalized in {
+        "北京", "天津", "上海", "重庆",
+        "河北", "山西", "辽宁", "吉林", "黑龙江", "江苏", "浙江", "安徽",
+        "福建", "江西", "山东", "河南", "湖北", "湖南", "广东", "海南",
+        "四川", "贵州", "云南", "陕西", "甘肃", "青海", "台湾",
+        "内蒙古", "广西", "西藏", "宁夏", "新疆", "香港", "澳门",
+    }
+
+
 def _llm_review(state: AgentState) -> ArtifactReview:
     from tabrec_agent.integrations.qwen_planner import (
         _extract_json,
@@ -269,7 +442,7 @@ def _llm_review(state: AgentState) -> ArtifactReview:
 
     observation = _latest_execution_observation(state)
     payload = {
-        "question": state["input"].user_query,
+        "question": state["input"].contextual_query(),
         "query_spec": state["query_spec"].model_dump()
         if state.get("query_spec")
         else None,
@@ -335,6 +508,7 @@ def _latest_execution_observation(state: AgentState) -> Any | None:
             in {
                 "execute_table_plan",
                 "run_calculation",
+                "run_pandas_sandbox",
                 "generate_chart",
                 "analyze_relationship",
                 "build_summary_evidence",
@@ -349,6 +523,15 @@ def _selected_table(state: AgentState) -> Any | None:
     tables = state.get("retrieved_tables") or []
     if not tables:
         return None
+    decision = state.get("source_decision")
+    selected_id = getattr(decision, "selected_table_id", None)
+    if selected_id:
+        selected = next(
+            (table for table in tables if table.table_id == selected_id),
+            None,
+        )
+        if selected is not None:
+            return selected
     spec = state.get("query_spec")
     index = spec.target_table_index if spec else 0
     return tables[min(max(index, 0), len(tables) - 1)]
@@ -413,6 +596,86 @@ def _is_deterministic_numeric_total(state: AgentState) -> bool:
     if len(columns) != 1 or len(rows) <= 1:
         return False
     return all(_as_number(row.get(columns[0])) is not None for row in rows)
+
+
+def _is_deterministic_period_comparison(state: AgentState) -> bool:
+    spec = state.get("query_spec")
+    result = state.get("compute_result")
+    if (
+        not spec
+        or spec.operation not in {"compare", "calculate"}
+        or spec.aggregation not in {"growth", "difference", "ratio"}
+        or not spec.baseline_period
+        or not spec.target_period
+        or spec.validation_issues
+        or result is None
+        or not result.success
+        or _as_number(result.value) is None
+    ):
+        return False
+
+    query = state["input"].user_query.lower()
+    percentage_requested = any(
+        token in query
+        for token in (
+            "%",
+            "percent",
+            "percentage",
+            "growth rate",
+            "增长率",
+            "增幅",
+            "百分比",
+            "百分之",
+        )
+    )
+    ratio_requested = any(
+        token in query for token in ("ratio", "倍", "比值", "比例")
+    )
+    expected = "ratio" if ratio_requested else "growth" if percentage_requested else "difference"
+    if spec.aggregation != expected:
+        return False
+
+    observation = _latest_execution_observation(state)
+    data = observation.data if observation else {}
+    result_rows = data.get("result_rows") or data.get("evidence_rows") or []
+    return bool(
+        observation
+        and observation.tool_name == "run_calculation"
+        and observation.success
+        and data.get("operation") == spec.aggregation
+        and data.get("rows_used", 0) >= 2
+        and len(result_rows) >= 2
+        and len(result.cited_cells) >= 2
+    )
+
+
+def _is_deterministic_sandbox_chart(state: AgentState) -> bool:
+    spec = state.get("query_spec")
+    if not spec or spec.operation != "visualize":
+        return False
+    observation = _latest_execution_observation(state)
+    if (
+        observation is None
+        or observation.tool_name != "generate_chart"
+        or not observation.success
+        or observation.data.get("source") != "pandas_sandbox"
+    ):
+        return False
+    data = observation.data
+    rows = data.get("rows") or []
+    x_column = str(data.get("x_column") or "")
+    y_column = str(data.get("y_column") or "")
+    generic = {"x", "y", "category", "categories", "value", "values"}
+    return bool(
+        rows
+        and x_column
+        and y_column
+        and x_column != y_column
+        and x_column.lower() not in generic
+        and y_column.lower() not in generic
+        and all(x_column in row and y_column in row for row in rows)
+        and any(_as_number(row.get(y_column)) is not None for row in rows)
+    )
 
 
 def _truncate(value: Any, limit: int = 7000) -> Any:

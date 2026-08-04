@@ -31,6 +31,8 @@ def execute_explorer_tool(
     try:
         if action.tool_name == "inspect_region":
             return inspect_region(request, action.args)
+        if action.tool_name == "profile_grid":
+            return profile_grid(request, action.args)
         if action.tool_name == "search_cells":
             return search_cells(request, action.args)
         if action.tool_name == "render_region":
@@ -86,7 +88,13 @@ def inspect_region(
     try:
         sheet = _sheet(values_book, table.sheet_name)
         formula_sheet = _sheet(formulas_book, sheet.title)
-        bounds = _region_bounds(sheet, args.get("range") or table.cell_range)
+        used_bounds = _used_bounds(sheet)
+        requested_range = args.get("range")
+        bounds = (
+            _region_bounds(sheet, requested_range)
+            if requested_range
+            else used_bounds
+        )
         min_col, min_row, max_col, max_row = _bounded_region(*bounds)
         rows: list[dict[str, Any]] = []
         for row_number in range(min_row, max_row + 1):
@@ -134,6 +142,20 @@ def inspect_region(
                 "workbook": str(path),
                 "sheet": sheet.title,
                 "range": _range_label(min_col, min_row, max_col, max_row),
+                "used_range": _range_label(*used_bounds),
+                "used_dimensions": {
+                    "rows": used_bounds[3] - used_bounds[1] + 1,
+                    "columns": used_bounds[2] - used_bounds[0] + 1,
+                },
+                "sheet_names": list(values_book.sheetnames),
+                "axis_snapshot": _axis_snapshot(sheet, used_bounds),
+                "table_ir_projection": {
+                    "range": table.cell_range,
+                    "columns": table.columns,
+                    "row_count": len(table.rows),
+                    "parser": table.metadata.get("parser"),
+                    "parser_source": table.metadata.get("parser_source"),
+                },
                 "rows": rows,
                 "merged_ranges": merged,
                 "parser_issues": table.metadata.get("parser_issues", []),
@@ -145,6 +167,110 @@ def inspect_region(
     finally:
         values_book.close()
         formulas_book.close()
+
+
+def profile_grid(
+    request: ExplorationRequest,
+    args: dict[str, Any],
+) -> ExplorerObservation:
+    """Enumerate a model-proposed rectangular grid without inferring its layout."""
+
+    table_index, table = _selected_table(request, args)
+    path = _workbook_path(table)
+    if path is None:
+        raise FileNotFoundError("The source workbook is unavailable for grid profiling")
+
+    data_range = str(args.get("data_range") or "").strip()
+    header_rows = _positive_int_list(args.get("column_header_rows"))
+    label_columns = _column_number_list(args.get("row_label_columns"))
+    if not data_range:
+        raise ValueError("profile_grid requires an explicit data_range")
+    if not header_rows:
+        raise ValueError("profile_grid requires column_header_rows")
+    if not label_columns:
+        raise ValueError("profile_grid requires row_label_columns")
+
+    from openpyxl import load_workbook
+    from openpyxl.utils import get_column_letter
+
+    workbook = load_workbook(path, read_only=False, data_only=True)
+    try:
+        sheet = _sheet(workbook, table.sheet_name)
+        min_col, min_row, max_col, max_row = _region_bounds(sheet, data_range)
+        if min_row > max_row or min_col > max_col:
+            raise ValueError("profile_grid received an invalid data_range")
+        if any(row < 1 or row > sheet.max_row for row in header_rows):
+            raise ValueError("column_header_rows fall outside the worksheet")
+        if any(column < 1 or column > sheet.max_column for column in label_columns):
+            raise ValueError("row_label_columns fall outside the worksheet")
+
+        numeric_cells: list[dict[str, Any]] = []
+        populated_cells = 0
+        for row_number in range(min_row, max_row + 1):
+            row_labels = {
+                get_column_letter(column_number): sheet.cell(
+                    row_number,
+                    column_number,
+                ).value
+                for column_number in label_columns
+            }
+            for column_number in range(min_col, max_col + 1):
+                cell = sheet.cell(row_number, column_number)
+                if cell.value not in (None, ""):
+                    populated_cells += 1
+                if isinstance(cell.value, bool) or not isinstance(cell.value, (int, float)):
+                    continue
+                column_labels = {
+                    str(header_row): sheet.cell(header_row, column_number).value
+                    for header_row in header_rows
+                }
+                numeric_cells.append(
+                    {
+                        "coordinate": cell.coordinate,
+                        "value": cell.value,
+                        "row_labels": row_labels,
+                        "column_labels": column_labels,
+                    }
+                )
+
+        descending = sorted(
+            numeric_cells,
+            key=lambda item: float(item["value"]),
+            reverse=True,
+        )
+        limit = min(max(int(args.get("limit", 5)), 1), 20)
+        structure_plan = {
+            "sheet": sheet.title,
+            "used_range": _range_label(*_used_bounds(sheet)),
+            "data_range": _range_label(min_col, min_row, max_col, max_row),
+            "row_label_columns": [
+                get_column_letter(column_number)
+                for column_number in label_columns
+            ],
+            "column_header_rows": header_rows,
+            "orientation": "records_by_rows_and_columns",
+        }
+        return ExplorerObservation(
+            tool_name="profile_grid",
+            success=bool(numeric_cells),
+            message=(
+                f"Profiled {len(numeric_cells)} numeric cells in "
+                f"{path.name}/{sheet.title}!{structure_plan['data_range']}."
+            ),
+            data={
+                "table_index": table_index,
+                "workbook": str(path),
+                "structure_plan": structure_plan,
+                "populated_cell_count": populated_cells,
+                "numeric_cell_count": len(numeric_cells),
+                "maximum": descending[0] if descending else None,
+                "minimum": descending[-1] if descending else None,
+                "top_values": descending[:limit],
+                "bottom_values": list(reversed(descending[-limit:])),
+            },
+        )
+    finally:
+        workbook.close()
 
 
 def search_cells(
@@ -208,7 +334,12 @@ def render_region(
     workbook = load_workbook(path, read_only=False, data_only=True)
     try:
         sheet = _sheet(workbook, table.sheet_name)
-        bounds = _region_bounds(sheet, args.get("range") or table.cell_range)
+        requested_range = args.get("range")
+        bounds = (
+            _region_bounds(sheet, requested_range)
+            if requested_range
+            else _used_bounds(sheet)
+        )
         bounds = _bounded_region(*bounds, max_rows=40, max_columns=24)
         range_label = _range_label(*bounds)
         cache_key = hashlib.sha256(
@@ -265,6 +396,15 @@ def visual_inspect(
         if request.current_query_spec is not None
         else None
     )
+    structured_context = [
+        {
+            "tool": item.tool_name,
+            "message": item.message,
+            "data": item.data,
+        }
+        for item in observations
+        if item.tool_name in {"inspect_region", "profile_grid"} and item.success
+    ]
     prompt = f"""
 Inspect this rendered worksheet region only to resolve spreadsheet structure and
 business semantics. Do not calculate the final answer and do not copy large
@@ -289,6 +429,7 @@ Current QuerySpec: {json.dumps(current_spec, ensure_ascii=False, default=str)}
 Parser issues: {json.dumps(request.parser_issues, ensure_ascii=False)}
 Validation issues: {json.dumps(request.validation_issues, ensure_ascii=False)}
 Rendered source: {json.dumps(render.data, ensure_ascii=False, default=str)}
+Structured coordinate evidence: {json.dumps(structured_context, ensure_ascii=False, default=str)[:8000]}
 Additional focus: {json.dumps(args, ensure_ascii=False, default=str)}
 """.strip()
     import os
@@ -374,6 +515,78 @@ def _region_bounds(sheet: Any, range_ref: Any) -> tuple[int, int, int, int]:
     except (TypeError, ValueError):
         pass
     return 1, 1, max(sheet.max_column, 1), max(sheet.max_row, 1)
+
+
+def _used_bounds(sheet: Any) -> tuple[int, int, int, int]:
+    """Return the worksheet's actual used rectangle before applying token bounds."""
+
+    return _region_bounds(sheet, sheet.calculate_dimension())
+
+
+def _axis_snapshot(
+    sheet: Any,
+    bounds: tuple[int, int, int, int],
+    *,
+    max_axis_items: int = 20,
+) -> dict[str, Any]:
+    from openpyxl.utils import get_column_letter
+
+    min_col, min_row, max_col, max_row = bounds
+    top_rows = []
+    for row_number in range(min_row, min(max_row, min_row + 2) + 1):
+        cells = []
+        for column_number in range(min_col, min(max_col, min_col + max_axis_items - 1) + 1):
+            cell = sheet.cell(row_number, column_number)
+            if cell.value not in (None, ""):
+                cells.append({"coordinate": cell.coordinate, "value": cell.value})
+        top_rows.append({"row": row_number, "cells": cells})
+
+    left_columns = []
+    for column_number in range(min_col, min(max_col, min_col + 2) + 1):
+        cells = []
+        for row_number in range(min_row, min(max_row, min_row + max_axis_items - 1) + 1):
+            cell = sheet.cell(row_number, column_number)
+            if cell.value not in (None, ""):
+                cells.append({"coordinate": cell.coordinate, "value": cell.value})
+        left_columns.append(
+            {
+                "column": get_column_letter(column_number),
+                "cells": cells,
+            }
+        )
+    return {"top_rows": top_rows, "left_columns": left_columns}
+
+
+def _positive_int_list(value: Any) -> list[int]:
+    values = value if isinstance(value, list) else [value]
+    result = []
+    for item in values:
+        try:
+            parsed = int(item)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0 and parsed not in result:
+            result.append(parsed)
+    return result
+
+
+def _column_number_list(value: Any) -> list[int]:
+    from openpyxl.utils import column_index_from_string
+
+    values = value if isinstance(value, list) else [value]
+    result = []
+    for item in values:
+        try:
+            parsed = (
+                int(item)
+                if isinstance(item, int) or str(item).strip().isdigit()
+                else column_index_from_string(str(item).strip().upper())
+            )
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0 and parsed not in result:
+            result.append(parsed)
+    return result
 
 
 def _bounded_region(
