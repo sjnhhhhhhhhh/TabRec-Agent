@@ -6,21 +6,31 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import BaseModel
 
 from tabrec_agent.runtime import execute_agent as _execute_agent
 from tabrec_agent.schemas import InputPayload
+from tabrec_agent.knowledge_base import KnowledgeBaseConflict, KnowledgeBaseError, KnowledgeBaseService
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR / "frontend"
+KNOWLEDGE_BASE = KnowledgeBaseService()
 
 
 class TabRecHandler(BaseHTTPRequestHandler):
     server_version = "TabRecAgent/0.1"
 
     def do_GET(self) -> None:
+        clean_path = unquote(self.path.split("?", 1)[0])
+        if clean_path in {"/api/knowledge", "/api/knowledge-base"}:
+            self._send_json(KNOWLEDGE_BASE.status())
+            return
+        if clean_path.startswith(("/api/knowledge/jobs/", "/api/knowledge-base/jobs/")):
+            job = KNOWLEDGE_BASE.job(clean_path.rsplit("/", 1)[-1])
+            self._send_json(job or {"error": "job not found"}, status=200 if job else 404)
+            return
         if self.path == "/api/health":
             try:
                 from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
@@ -52,19 +62,50 @@ class TabRecHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._stream_started = False
-        if self.path not in {"/api/ask", "/api/ask/stream"}:
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        if path == "/api/knowledge/upload":
+            try:
+                query = parse_qs(parsed.query)
+                filename = (query.get("filename") or [""])[0]
+                language = (query.get("language") or ["chinese"])[0]
+                replace = (query.get("replace") or ["false"])[0].lower() in {"1", "true", "yes"}
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > KNOWLEDGE_BASE.max_upload_bytes:
+                    raise KnowledgeBaseError("文件超过上传大小限制。")
+                job = KNOWLEDGE_BASE.submit_upload(
+                    filename,
+                    self.rfile.read(length) if length else b"",
+                    language=language,
+                    replace=replace,
+                )
+                self._send_json(job, status=202)
+            except KnowledgeBaseConflict as error:
+                self._send_json({"error": str(error), "code": "conflict"}, status=409)
+            except (KnowledgeBaseError, ValueError) as error:
+                self._send_json({"error": str(error)}, status=400)
+            return
+        if path in {"/api/knowledge/reindex", "/api/knowledge-base/reindex"}:
+            try:
+                self._send_json(KNOWLEDGE_BASE.submit_reindex(), status=202)
+            except KnowledgeBaseConflict as error:
+                self._send_json({"error": str(error)}, status=409)
+            except KnowledgeBaseError as error:
+                self._send_json({"error": str(error)}, status=400)
+            return
+        if path not in {"/api/ask", "/api/ask/stream"}:
             self._send_json({"error": "not found"}, status=404)
             return
 
         try:
             input_payload = self._input_payload()
-            if self.path == "/api/ask/stream":
+            if path == "/api/ask/stream":
                 self._stream_answer(input_payload)
             else:
                 state, performance = _execute_agent(input_payload)
                 self._send_json(_state_to_response(state, performance))
         except Exception as error:  # noqa: BLE001
-            if self.path == "/api/ask/stream" and self._stream_started:
+            if path == "/api/ask/stream" and self._stream_started:
                 self._send_stream_event({"type": "error", "message": str(error)})
                 self.close_connection = True
             else:
@@ -176,6 +217,8 @@ class TabRecHandler(BaseHTTPRequestHandler):
             content_type = "text/css; charset=utf-8"
         elif target.suffix == ".js":
             content_type = "application/javascript; charset=utf-8"
+        elif target.suffix == ".png":
+            content_type = "image/png"
 
         body = target.read_bytes()
         self.send_response(200)
