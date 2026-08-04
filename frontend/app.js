@@ -868,7 +868,7 @@ function extractEvidenceTable(data) {
   const columns = Array.from(new Set(rows.flatMap((row) => Object.keys(row)))).slice(0, 16);
   return {
     type: "evidence_table",
-    caption: "后端返回的证据行 / 执行明细预览。",
+    caption: "来自原始 Excel 的证据行，不包含聚合结果。",
     columns,
     rows: rows.slice(0, 30),
   };

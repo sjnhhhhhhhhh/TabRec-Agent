@@ -90,6 +90,7 @@ class SandboxResult:
     success: bool
     result_rows: list[dict[str, Any]] = field(default_factory=list)
     evidence_rows: list[dict[str, Any]] = field(default_factory=list)
+    evidence_provided: bool = False
     result_type: str = ""
     truncated: bool = False
     error: str | None = None
@@ -249,15 +250,18 @@ def _sandbox_worker(
         result_rows, result_type, result_truncated = _serialize_tabular(
             environment.get("result")
         )
+        evidence_provided = "evidence" in environment and environment.get("evidence") is not None
         evidence_value = environment.get("evidence")
-        evidence_rows, _, evidence_truncated = _serialize_tabular(
-            evidence_value if evidence_value is not None else environment.get("result")
-        )
+        if evidence_provided:
+            evidence_rows, _, evidence_truncated = _serialize_tabular(evidence_value)
+        else:
+            evidence_rows, evidence_truncated = [], False
         connection.send(
             {
                 "success": True,
                 "result_rows": result_rows,
                 "evidence_rows": evidence_rows,
+                "evidence_provided": evidence_provided,
                 "result_type": result_type,
                 "truncated": result_truncated or evidence_truncated,
                 "error": None,
@@ -269,6 +273,7 @@ def _sandbox_worker(
                 "success": False,
                 "result_rows": [],
                 "evidence_rows": [],
+                "evidence_provided": False,
                 "result_type": "",
                 "truncated": False,
                 "error": f"{type(error).__name__}: {error}",

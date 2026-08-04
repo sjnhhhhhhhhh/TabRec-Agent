@@ -91,9 +91,17 @@ class ExcelToolSession:
         self.timeout_seconds = timeout_seconds
         self.question = question
         self.config = config or MainAgentConfig()
-        self.table_records = {
-            f"table_{index}": table.rows for index, table in enumerate(tables)
-        }
+        self.table_records = {}
+        for index, table in enumerate(tables):
+            data_start = int(table.metadata.get("data_start_row") or 1)
+            self.table_records[f"table_{index}"] = [
+                {
+                    **row,
+                    "_source_row": row.get("_source_row", data_start + row_index),
+                    "_source_table_id": row.get("_source_table_id", table.table_id),
+                }
+                for row_index, row in enumerate(table.rows)
+            ]
         self.latest_result_rows: list[dict[str, Any]] = []
         self.latest_evidence_rows: list[dict[str, Any]] = []
 
@@ -244,6 +252,7 @@ class ExcelToolSession:
 
     def run_pandas(self, code: str) -> dict[str, Any]:
         cleaned = _clean_code(code)
+        previous_evidence = list(self.latest_evidence_rows)
         try:
             output = run_pandas_code(
                 cleaned,
@@ -264,16 +273,39 @@ class ExcelToolSession:
                 "error": output.error,
                 "available_tables": list(self.table_records),
             }
+        explicit_evidence = list(output.evidence_rows[:30])
+        if explicit_evidence and _has_source_provenance(explicit_evidence):
+            evidence_rows = explicit_evidence
+            evidence_source = "explicit_source_rows"
+        elif previous_evidence and _has_source_provenance(previous_evidence):
+            evidence_rows = previous_evidence[:30]
+            evidence_source = "previous_tool_lineage"
+        else:
+            evidence_rows = self._source_evidence_rows(limit=30)
+            evidence_source = "source_preview"
         result = {
             "success": True,
             "result_type": output.result_type,
             "result_rows": output.result_rows,
-            "evidence_rows": output.evidence_rows[:30],
+            "evidence_rows": evidence_rows,
+            "evidence_source": evidence_source,
+            "evidence_explicitly_provided": output.evidence_provided,
             "truncated": output.truncated,
         }
         self.latest_result_rows = list(output.result_rows)
-        self.latest_evidence_rows = list(output.evidence_rows[:30])
+        self.latest_evidence_rows = list(evidence_rows)
         return result
+
+    def _source_evidence_rows(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for records in self.table_records.values():
+            for row in records:
+                if not isinstance(row, dict):
+                    continue
+                rows.append(dict(row))
+                if len(rows) >= limit:
+                    return rows
+        return rows
 
     def derive_dimension(
         self,
@@ -621,7 +653,9 @@ def _build_tools(session: ExcelToolSession) -> list[Any]:
 
         pd, np, math, re, tables and df are preloaded. Imports and file/network I/O
         are forbidden. Assign the final scalar/list/DataFrame to `result`. Assign
-        supporting source rows to `evidence` when possible.
+        supporting unaggregated source rows to `evidence`. For aggregation,
+        comparison and chart tasks this is mandatory. Preserve `_source_row` and
+        `_source_table_id`; never assign the aggregated `result` to `evidence`.
         """
         return _json(session.run_pandas(code))
 
@@ -760,6 +794,15 @@ def _clean_code(code: str) -> str:
             line,
         )
     ).strip()
+
+
+def _has_source_provenance(rows: list[dict[str, Any]]) -> bool:
+    return bool(rows) and all(
+        row.get("_source_row") is not None
+        and bool(row.get("_source_table_id"))
+        for row in rows
+        if isinstance(row, dict)
+    )
 
 
 def _json(value: Any) -> str:

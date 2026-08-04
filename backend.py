@@ -719,16 +719,22 @@ def _result_details(state: dict[str, Any]) -> dict[str, Any]:
         ),
         {},
     )
+    calculation_evidence = calculation.get("evidence_rows") or []
+    if calculation_evidence and not _has_source_provenance(calculation_evidence):
+        calculation_evidence = []
     evidence_rows = (
-        table_plan.get("rows")
-        or table_plan.get("result_rows")
-        or calculation.get("evidence_rows")
-        or calculation.get("result_rows")
-        or chart.get("rows")
-        or (getattr(table, "rows", [])[:10] if table else [])
+        calculation_evidence
+        or table_plan.get("rows")
+        or _source_table_preview(table, limit=30)
     )
     return {
         "preview_rows": evidence_rows,
+        "result_rows": (
+            calculation.get("result_rows")
+            or table_plan.get("result_rows")
+            or chart.get("rows")
+            or []
+        ),
         "intermediate_steps": getattr(result, "intermediate_steps", []) if result else [],
         "calculation": _dump(calculation),
         "table_plan": _dump(table_plan),
@@ -736,6 +742,31 @@ def _result_details(state: dict[str, Any]) -> dict[str, Any]:
         "tool_observations": _dump(state.get("tool_observations") or []),
         "route_history": state.get("route_history", []),
     }
+
+
+def _has_source_provenance(rows: list[dict[str, Any]]) -> bool:
+    return bool(rows) and all(
+        isinstance(row, dict)
+        and row.get("_source_row") is not None
+        and bool(row.get("_source_table_id"))
+        for row in rows
+    )
+
+
+def _source_table_preview(table: Any, limit: int = 30) -> list[dict[str, Any]]:
+    if table is None:
+        return []
+    data_start = int(getattr(table, "metadata", {}).get("data_start_row") or 1)
+    table_id = str(getattr(table, "table_id", ""))
+    return [
+        {
+            **row,
+            "_source_row": row.get("_source_row", data_start + index),
+            "_source_table_id": row.get("_source_table_id", table_id),
+        }
+        for index, row in enumerate(getattr(table, "rows", [])[:limit])
+        if isinstance(row, dict)
+    ]
 
 
 def _visualization_html(state: dict[str, Any]) -> str | None:
