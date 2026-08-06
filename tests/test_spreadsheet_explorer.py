@@ -5,7 +5,7 @@ from openpyxl import Workbook
 from tabrec_agent.exploration import run_spreadsheet_explorer
 from tabrec_agent.exploration.skill import load_spreadsheet_explorer_skill
 from tabrec_agent.exploration.tools import inspect_region, render_region
-from tabrec_agent.nodes.react_loop import plan_react_action
+from tabrec_agent.nodes.react_loop import INLINE_EXPLORER_TOOLS, plan_react_action
 from tabrec_agent.schemas import (
     ExplorationRequest,
     InputPayload,
@@ -148,10 +148,13 @@ def test_main_react_node_invokes_explorer_and_uses_its_report(tmp_path):
 
     updates = plan_react_action(state)
 
-    assert updates["pending_action"].tool_name == "replan"
-    assert updates["exploration_report"].recommended_action == "replan"
-    assert updates["tool_observations"][-1].tool_name == "spreadsheet_explorer"
-    assert "spreadsheet_explorer:replan" in updates["route_history"]
+    # The explorer is interleaved one step at a time into the main loop rather
+    # than run to completion inline, so a low-confidence plan yields the
+    # explorer's next inspection tool, chosen by the explorer skill.
+    assert updates["pending_action"].tool_name in INLINE_EXPLORER_TOOLS
+    action = updates["pending_action"].tool_name
+    assert f"explorer_skill:{action}" in updates["route_history"]
+    assert f"plan_action:{action}" in updates["route_history"]
 
 
 def test_visual_uncertainty_forces_inspect_render_visual_sequence(
@@ -243,8 +246,15 @@ def test_low_confidence_after_explorer_replan_clarifies_without_second_explorati
         "task_route": TaskRoute(operation="lookup"),
         "exploration_report": report,
         "tool_observations": [
+            # The explorer reports under the tool it actually ran, and its
+            # report has already been folded into the plan.
             ToolObservation(
-                tool_name="spreadsheet_explorer",
+                tool_name="inspect_region",
+                success=False,
+                message=report.reason,
+            ),
+            ToolObservation(
+                tool_name="exploration_report_applied",
                 success=False,
                 message=report.reason,
             ),

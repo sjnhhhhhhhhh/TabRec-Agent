@@ -714,7 +714,7 @@ def _needs_direct_plan_repair(state: AgentState, spec: QuerySpec) -> bool:
 
 def _explorer_was_used(state: AgentState) -> bool:
     return any(
-        item.tool_name in {*INLINE_EXPLORER_TOOLS, "spreadsheet_explorer"}
+        item.tool_name in INLINE_EXPLORER_TOOLS
         for item in state.get("tool_observations", [])
     )
 
@@ -726,7 +726,7 @@ def _failed_execution_after_explorer(state: AgentState) -> bool:
             index
             for index in range(len(observations) - 1, -1, -1)
             if observations[index].tool_name
-            in {*INLINE_EXPLORER_TOOLS, "spreadsheet_explorer"}
+            in INLINE_EXPLORER_TOOLS
         ),
         None,
     )

@@ -40,6 +40,10 @@ def _resolve_react_engine(
 ) -> Literal["legacy", "langchain"]:
     if payload is None and thread_id in PENDING_REACT_ENGINES:
         return PENDING_REACT_ENGINES[thread_id]
+    if payload is not None and payload.index_name.startswith("mock"):
+        # Every legacy node short-circuits on a mock index; the Pro path has no
+        # such guard and would issue real paid calls for a mock request.
+        return "legacy"
     if requested_engine is not None:
         return requested_engine
     if payload is not None and payload.react_engine is not None:
