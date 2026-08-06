@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 from collections import Counter
 from datetime import datetime, timezone
@@ -41,7 +42,8 @@ def main() -> None:
         return
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    config = _agent_config(args.rule_only)
+    config = _agent_config(args.rule_only, args.react_engine)
+    print(f"react_engine={config.react_engine} trace={args.trace}", flush=True)
     new_records = []
     for index, case in enumerate(pending, start=1):
         print(
@@ -54,7 +56,13 @@ def main() -> None:
                 case_to_payload(case),
                 config=config,
             )
-            record = build_prediction_record(case, state, performance)
+            record = build_prediction_record(
+                case,
+                state,
+                performance,
+                include_trace=args.trace,
+                trace_content_limit=args.trace_content_limit,
+            )
         except Exception as error:  # noqa: BLE001
             record = _error_record(case, error)
             print(f"  error: {error}", flush=True)
@@ -144,6 +152,30 @@ def _parse_args() -> argparse.Namespace:
         action="store_false",
         help="Do not skip validation IDs already present in the output file.",
     )
+    parser.add_argument(
+        "--react-engine",
+        choices=["legacy", "langchain"],
+        default="legacy",
+        help=(
+            "Engine under test. 'legacy' is the deterministic-plan graph that "
+            "produced every existing result set; 'langchain' is the Pro ReAct "
+            "agent. Recorded in each record as react_engine."
+        ),
+    )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help=(
+            "Record the per-step tool trace in each record. Needed to inspect "
+            "what the agent did after a failure; it makes the output much larger."
+        ),
+    )
+    parser.add_argument(
+        "--trace-content-limit",
+        type=int,
+        default=2000,
+        help="Characters kept per tool result when --trace is set.",
+    )
     parser.add_argument("--fail-fast", action="store_true")
     parser.set_defaults(resume=True)
     args = parser.parse_args()
@@ -152,10 +184,16 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def _agent_config(rule_only: bool) -> MainAgentConfig:
+def _agent_config(rule_only: bool, react_engine: str) -> MainAgentConfig:
+    # execute_agent only derives the engine when no config is passed, and this
+    # runner always passes one, so the choice has to be set here.
     if not rule_only:
-        return MainAgentConfig()
+        return MainAgentConfig(react_engine=react_engine)
+    # The header parser reads its mode from the environment rather than the
+    # config, so --rule-only has to disable it here to actually cost no tokens.
+    os.environ["TABREC_HEADER_PARSER_MODE"] = "rule"
     return MainAgentConfig(
+        react_engine=react_engine,
         planner_provider="rule",
         enable_llm_synthesis=False,
         enable_llm_review=False,
@@ -256,10 +294,14 @@ def _build_summary(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "dataset": str(args.dataset),
         "mode": "mimo_oracle",
+        "react_engine": args.react_engine,
         "records": len(records),
         "completed": len(completed),
         "errors": len(records) - len(completed),
         "category_counts": dict(Counter(record.get("category") for record in records)),
+        "engine_counts": dict(
+            Counter(record.get("react_engine", "unknown") for record in records)
+        ),
         "performance": {
             "mean_elapsed_ms": round(statistics.fmean(elapsed), 2) if elapsed else 0,
             "p50_elapsed_ms": _percentile(elapsed, 0.50),

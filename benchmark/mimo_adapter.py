@@ -114,6 +114,9 @@ def build_prediction_record(
     case: MiMoCase,
     state: dict[str, Any],
     performance: dict[str, Any],
+    *,
+    include_trace: bool = False,
+    trace_content_limit: int = 2000,
 ) -> dict[str, Any]:
     final_answer = state.get("final_answer")
     route = state.get("task_route")
@@ -154,6 +157,10 @@ def build_prediction_record(
             for table in tables
         ],
         "route_history": state.get("route_history") or [],
+        "react_engine": _react_engine(state),
+        "tool_trace": (
+            _tool_trace(state, trace_content_limit) if include_trace else None
+        ),
         "errors": [_dump(item) for item in state.get("errors") or []],
         "performance": performance,
         "status": "completed",
@@ -164,6 +171,48 @@ def build_prediction_record(
             "meta_operation_list": case.meta_operation_list,
         },
     }
+
+
+def _react_engine(state: dict[str, Any]) -> str:
+    """Record which engine produced the prediction.
+
+    Without this every comparison has to reverse-engineer the engine from
+    route_history prefixes.
+    """
+    return str(getattr(state.get("config"), "react_engine", "") or "unknown")
+
+
+def _tool_trace(state: dict[str, Any], content_limit: int) -> list[dict[str, Any]]:
+    """Return the per-step tool trace so a run can be inspected after the fact.
+
+    The Pro engine keeps the full LangChain transcript, so its trace shows both
+    the arguments the model chose and what came back. The legacy engine only
+    keeps observations, so its trace is result-only.
+    """
+    if _react_engine(state) == "langchain":
+        try:
+            from tabrec_agent.langchain_baseline import serialize_tool_trace
+        except ImportError:  # langchain is optional for legacy-only runs
+            return []
+        return serialize_tool_trace(
+            state.get("react_messages") or [],
+            content_limit=content_limit,
+        )
+
+    trace: list[dict[str, Any]] = []
+    for observation in state.get("tool_observations") or []:
+        content = json.dumps(observation.data, ensure_ascii=False, default=str)
+        trace.append(
+            {
+                "kind": "tool_result",
+                "name": observation.tool_name,
+                "success": observation.success,
+                "message": observation.message,
+                "content": content[:content_limit],
+                "truncated": len(content) > content_limit,
+            }
+        )
+    return trace
 
 
 def _dump(value: Any) -> Any:
