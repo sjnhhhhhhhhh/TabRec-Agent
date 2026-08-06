@@ -46,6 +46,8 @@ class AgentState(TypedDict, total=False):
     tool_observations: list[ToolObservation]
     explorer_observations: list[ExplorerObservation]
     exploration_report: ExplorationReport
+    react_messages: list[Any]
+    react_session_snapshot: dict[str, Any]
     compute_agent_request: ComputeAgentRequest
     query_spec: QuerySpec
     task_plan: IterativeTaskPlan

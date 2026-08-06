@@ -37,18 +37,24 @@ def run_langchain_react(state: AgentState) -> dict[str, Any]:
 
     payload = state["input"]
     config = state["config"]
+    prior_messages = state.get("react_messages") or []
     try:
-        context_text = (
-            state.get("rag_context").context_text if state.get("rag_context") else ""
-        )
-        if not payload.oracle_workbook_paths:
-            context_text = selected_source_context(state, tables[0])
+        context_text = ""
+        if not prior_messages:
+            # A continued run replays the manifest and context it already saw.
+            context_text = (
+                state.get("rag_context").context_text if state.get("rag_context") else ""
+            )
+            if not payload.oracle_workbook_paths:
+                context_text = selected_source_context(state, tables[0])
         run = run_langchain_agent_on_tables(
             payload.contextual_query(),
             tables,
             config=config,
             context_text=context_text,
             repair_feedback=state.get("repair_feedback", ""),
+            prior_messages=prior_messages,
+            session_snapshot=state.get("react_session_snapshot") or {},
         )
     except Exception as error:  # noqa: BLE001
         return _failed(state, f"{type(error).__name__}: {error}")
@@ -91,6 +97,8 @@ def run_langchain_react(state: AgentState) -> dict[str, Any]:
     )
     return {
         "tool_observations": [*state.get("tool_observations", []), *observations],
+        "react_messages": run.messages,
+        "react_session_snapshot": run.session_snapshot,
         "compute_result": result,
         "final_answer": FinalAnswer(
             answer=answer or "当前未能从候选表格中得到可靠答案。",
@@ -155,13 +163,21 @@ def prepare_langchain_retry(state: AgentState) -> dict[str, Any]:
         or getattr(verification, "reason", "")
         or "The previous attempt did not satisfy the output contract."
     )
+    # react_messages and react_session_snapshot are deliberately kept: the next
+    # round continues the same conversation and tool session instead of starting
+    # over from the workbook manifest.
     return {
         "repair_feedback": feedback,
         "compute_result": None,
         "verification": None,
         "final_answer": None,
         "artifact_review": None,
-        "route_history": [*state.get("route_history", []), "langchain_react_retry"],
+        "route_history": [
+            *state.get("route_history", []),
+            "langchain_react_continue"
+            if state.get("react_messages")
+            else "langchain_react_retry",
+        ],
     }
 
 

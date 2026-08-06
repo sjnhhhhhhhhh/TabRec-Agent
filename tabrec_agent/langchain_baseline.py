@@ -4,12 +4,12 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.messages import AIMessage, ToolMessage
+from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain.tools import tool
 from langchain_openai import ChatOpenAI
 
@@ -76,6 +76,8 @@ class LangChainAgentRun:
     route_history: list[str]
     messages: list[Any]
     tool_results: list[dict[str, Any]]
+    session_snapshot: dict[str, Any] = field(default_factory=dict)
+    continued: bool = False
 
 
 class ExcelToolSession:
@@ -104,6 +106,36 @@ class ExcelToolSession:
             ]
         self.latest_result_rows: list[dict[str, Any]] = []
         self.latest_evidence_rows: list[dict[str, Any]] = []
+        self.derived_tables: set[str] = set()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Export the mutable state an outer retry must not lose.
+
+        Only tables enriched by derive_dimension are exported; every other table
+        is rebuilt identically from TableIR by the next session.
+        """
+        return {
+            "derived_table_records": {
+                name: self.table_records[name] for name in sorted(self.derived_tables)
+            },
+            "latest_result_rows": list(self.latest_result_rows),
+            "latest_evidence_rows": list(self.latest_evidence_rows),
+        }
+
+    def restore(self, snapshot: dict[str, Any] | None) -> None:
+        """Re-apply derived columns and latest rows produced by an earlier round."""
+        if not snapshot:
+            return
+        derived = snapshot.get("derived_table_records") or {}
+        for name, records in derived.items():
+            if name not in self.table_records or not isinstance(records, list):
+                continue
+            self.table_records[name] = [
+                dict(row) for row in records if isinstance(row, dict)
+            ]
+            self.derived_tables.add(name)
+        self.latest_result_rows = list(snapshot.get("latest_result_rows") or [])
+        self.latest_evidence_rows = list(snapshot.get("latest_evidence_rows") or [])
 
     def manifest(self) -> dict[str, Any]:
         return {
@@ -389,6 +421,7 @@ class ExcelToolSession:
         resolved_count = len(items) - len(unresolved)
         coverage = resolved_count / len(items)
         self.table_records[table_name] = enriched
+        self.derived_tables.add(table_name)
         self.latest_evidence_rows = evidence_rows[:30]
         return {
             "success": coverage >= 0.8,
@@ -545,8 +578,17 @@ def run_langchain_agent_on_tables(
     config: MainAgentConfig | None = None,
     context_text: str = "",
     repair_feedback: str = "",
+    prior_messages: list[Any] | None = None,
+    session_snapshot: dict[str, Any] | None = None,
 ) -> LangChainAgentRun:
-    """Run the stock LangChain agent over tables already selected by the harness."""
+    """Run the stock LangChain agent over tables already selected by the harness.
+
+    When ``prior_messages`` is supplied the earlier conversation is replayed into
+    the agent and only the review feedback is appended, so a retry repairs the
+    previous attempt instead of restarting it. ``session_snapshot`` restores the
+    tool-side state (derived columns, latest result and evidence rows) that the
+    previous round produced.
+    """
 
     config = config or MainAgentConfig()
     started = time.monotonic()
@@ -556,6 +598,7 @@ def run_langchain_agent_on_tables(
         question=question,
         config=config,
     )
+    session.restore(session_snapshot)
     tools = _build_tools(session)
     model = _build_model(config)
     agent = create_agent(
@@ -563,40 +606,148 @@ def run_langchain_agent_on_tables(
         tools=tools,
         system_prompt=SYSTEM_PROMPT,
     )
-    manifest = session.manifest()
-    user_message = (
-        f"用户问题：\n{question}\n\n"
-        "外层 harness 已经提供以下候选表；不要再次执行知识库召回。"
-        "请使用工具读取真实数据后回答。\n"
-        + json.dumps(manifest, ensure_ascii=False, default=str)
+    history = (
+        _continuable_history(prior_messages, config)
+        if config.react_keep_history_on_retry
+        else []
     )
-    if context_text:
-        user_message += "\n\n外层检索上下文（仅作定位提示）：\n" + context_text[:12000]
-    if repair_feedback:
-        user_message += (
-            "\n\n上一轮输出审查反馈：\n"
-            + repair_feedback[:3000]
-            + "\n请保留正确工作，只修复反馈指出的问题。"
-        )
+    if history:
+        agent_input = [*history, HumanMessage(content=_repair_message(repair_feedback))]
+    else:
+        agent_input = [HumanMessage(content=_task_message(
+            question,
+            session.manifest(),
+            context_text,
+            repair_feedback,
+        ))]
     agent_started = time.monotonic()
     result = agent.invoke(
-        {"messages": [{"role": "user", "content": user_message}]},
+        {"messages": agent_input},
         config={"recursion_limit": max(12, config.react_max_steps * 2 + 2)},
     )
     agent_ms = int((time.monotonic() - agent_started) * 1000)
     messages = list(result.get("messages") or [])
-    answer = _final_ai_text(messages)
-    route_history = _route_history(messages)
+    # Everything before this offset was produced by an earlier round; the caller
+    # already recorded its observations, tokens and route history.
+    new_messages = messages[len(agent_input) :]
+    # Only the new round may produce the answer. Falling back to the transcript
+    # would resurface the answer the reviewer just rejected.
+    answer = _final_ai_text(new_messages)
+    route_history = _route_history(new_messages)
     total_ms = int((time.monotonic() - started) * 1000)
-    performance = _performance(messages, total_ms, 0, agent_ms)
+    performance = _performance(new_messages, total_ms, 0, agent_ms)
     return LangChainAgentRun(
         answer=answer,
         tables=tables,
         performance=performance,
         route_history=route_history,
         messages=messages,
-        tool_results=extract_tool_results(messages),
+        tool_results=extract_tool_results(new_messages),
+        session_snapshot=session.snapshot(),
+        continued=bool(history),
     )
+
+
+def _task_message(
+    question: str,
+    manifest: dict[str, Any],
+    context_text: str,
+    repair_feedback: str,
+) -> str:
+    message = (
+        f"用户问题：\n{question}\n\n"
+        "外层 harness 已经提供以下候选表；不要再次执行知识库召回。"
+        "请使用工具读取真实数据后回答。\n"
+        + json.dumps(manifest, ensure_ascii=False, default=str)
+    )
+    if context_text:
+        message += "\n\n外层检索上下文（仅作定位提示）：\n" + context_text[:12000]
+    if repair_feedback:
+        message += (
+            "\n\n上一轮输出审查反馈：\n"
+            + repair_feedback[:3000]
+            + "\n请保留正确工作，只修复反馈指出的问题。"
+        )
+    return message
+
+
+def _repair_message(repair_feedback: str) -> str:
+    return (
+        "上一轮输出审查未通过：\n"
+        + (repair_feedback or "输出未满足交付契约。")[:3000]
+        + "\n\n上面的工具结果、派生列和中间数据仍然有效，可以直接引用。"
+        "请只修复反馈指出的问题，不要重跑已经成功的探索步骤，然后给出修正后的最终答案。"
+    )
+
+
+def _continuable_history(
+    messages: list[Any] | None,
+    config: MainAgentConfig,
+) -> list[Any]:
+    """Turn a finished run's messages into a replayable prefix for the next run.
+
+    The system prompt is dropped because create_agent injects it again.
+    """
+    if not messages:
+        return []
+    kept = [message for message in messages if not isinstance(message, SystemMessage)]
+    kept = _compact_tool_messages(kept, config.react_history_tool_content_limit)
+    return _trim_history(kept, config.react_history_max_chars)
+
+
+def _compact_tool_messages(messages: list[Any], content_limit: int) -> list[Any]:
+    compacted: list[Any] = []
+    for message in messages:
+        content = str(message.content)
+        if isinstance(message, ToolMessage) and len(content) > content_limit:
+            message = message.model_copy(
+                update={"content": content[:content_limit] + "…[truncated]"}
+            )
+        compacted.append(message)
+    return compacted
+
+
+def _trim_history(messages: list[Any], max_chars: int) -> list[Any]:
+    """Drop the oldest rounds so a continued run stays inside the token budget.
+
+    A tool call and its results must stay together, so trimming happens at round
+    boundaries rather than message boundaries. The opening task message is always
+    kept because it carries the question and the table manifest.
+    """
+    if not messages:
+        return []
+    head = messages[:1]
+    rounds = _tool_rounds(messages[1:])
+    budget = max_chars - _message_chars(head)
+    kept: list[list[Any]] = []
+    for block in reversed(rounds):
+        size = _message_chars(block)
+        if kept and size > budget:
+            break
+        budget -= size
+        kept.append(block)
+    kept.reverse()
+    return [*head, *[message for block in kept for message in block]]
+
+
+def _tool_rounds(messages: list[Any]) -> list[list[Any]]:
+    """Group each tool-calling message with the tool results that answer it."""
+    rounds: list[list[Any]] = []
+    current: list[Any] = []
+    for message in messages:
+        if isinstance(message, ToolMessage) and current:
+            current.append(message)
+            continue
+        if current:
+            rounds.append(current)
+        current = [message]
+    if current:
+        rounds.append(current)
+    return rounds
+
+
+def _message_chars(messages: list[Any]) -> int:
+    return sum(len(str(message.content)) for message in messages)
 
 
 def _build_tools(session: ExcelToolSession) -> list[Any]:
