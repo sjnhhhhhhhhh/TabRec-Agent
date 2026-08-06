@@ -10,6 +10,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from tabrec_agent.header_quality import header_warning
 from tabrec_agent.metrics import ensure_llm_call_budget, record_llm_call
 from tabrec_agent.planner_skill import load_planner_execution_strategy_skill
 from tabrec_agent.schemas import (
@@ -789,6 +790,9 @@ def _build_prompt(
                 # Column names are planning facts, not optional row context.
                 "columns": table.columns,
                 "column_hints": _column_hints(table),
+                # Without this the planner has no signal that its column names
+                # may be wrong, and commits to a plan that cannot execute.
+                "header_warning": header_warning(table) or None,
                 "preview_rows": _safe_preview_rows(table.rows, limit=3),
                 "retrieval_score": (
                     hits_by_id[table.table_id].score

@@ -12,6 +12,7 @@ from tabrec_agent.analysis_tools import (
     build_summary_evidence,
     profile_table,
 )
+from tabrec_agent.header_quality import table_is_suspicious
 from tabrec_agent.pandas_sandbox import SandboxValidationError, run_pandas_code
 from tabrec_agent.plan_validation import assess_query_spec
 from tabrec_agent.schemas import (
@@ -287,14 +288,7 @@ def _should_use_main_agent_controller(
         if isinstance(index, int)
         and 0 <= index < len(state.get("retrieved_tables", []))
     ]
-    parser_is_uncertain = any(
-        table.metadata.get("parser_issues")
-        or any(
-            re.fullmatch(r"(?:column|unnamed)_?\d+", str(column), re.IGNORECASE)
-            for column in table.columns
-        )
-        for table in target_tables
-    )
+    parser_is_uncertain = any(table_is_suspicious(table) for table in target_tables)
     return bool(
         state.get("repair_feedback")
         or execution_failed
@@ -666,10 +660,7 @@ def _needs_exploration(state: AgentState, spec: QuerySpec) -> bool:
         for index in target_indices:
             if not isinstance(index, int) or not 0 <= index < len(state.get("retrieved_tables", [])):
                 continue
-            parser_issues = state["retrieved_tables"][index].metadata.get(
-                "parser_issues", []
-            )
-            if parser_issues:
+            if table_is_suspicious(state["retrieved_tables"][index]):
                 return True
     failed = [
         item
