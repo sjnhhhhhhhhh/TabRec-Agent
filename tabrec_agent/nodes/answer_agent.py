@@ -272,6 +272,13 @@ def _execution_view(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     view = dict(data)
+    if view.get("evidence_source") == "source_preview":
+        # These rows are the top of the table, not rows the analysis selected.
+        # Passing them as evidence invites the model to cite unrelated rows.
+        view.pop("evidence_rows", None)
+        view["evidence_note"] = (
+            "本次执行没有产生可追溯的证据行，下方数据仅为表格预览，不能作为答案依据。"
+        )
     for key in ("matched_rows_full", "rows", "result_rows", "evidence_rows"):
         rows = view.get(key)
         if isinstance(rows, list) and len(rows) > 30:

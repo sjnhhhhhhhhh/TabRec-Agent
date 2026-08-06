@@ -319,6 +319,10 @@ class ExcelToolSession:
             "success": True,
             "result_type": output.result_type,
             "result_rows": output.result_rows,
+            # A source preview is the top of the table, not rows the analysis
+            # selected. It is reported so the model can see the shape, but it is
+            # not citable evidence and downstream prompts must not treat it as
+            # supporting the answer.
             "evidence_rows": evidence_rows,
             "evidence_source": evidence_source,
             "evidence_explicitly_provided": output.evidence_provided,

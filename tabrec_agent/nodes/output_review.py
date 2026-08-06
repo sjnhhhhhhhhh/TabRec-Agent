@@ -693,6 +693,13 @@ def _review_execution_view(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     view = dict(data)
+    if view.get("evidence_source") == "source_preview":
+        # Reviewing a preview of the table's first rows as if it supported the
+        # answer is how an ungrounded answer passes review.
+        view.pop("evidence_rows", None)
+        view["evidence_note"] = (
+            "本次执行没有产生可追溯的证据行，下方数据仅为表格预览，不能作为答案依据。"
+        )
     full_rows = view.get("matched_rows_full")
     if isinstance(full_rows, list) and len(full_rows) > 12:
         view["matched_rows_full"] = full_rows[:12]

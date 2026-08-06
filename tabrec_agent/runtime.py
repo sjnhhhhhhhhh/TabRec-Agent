@@ -21,6 +21,34 @@ NodeCallback = Callable[
 GRAPH_CHECKPOINTER = InMemorySaver()
 PENDING_PERFORMANCE: dict[str, dict[str, Any]] = {}
 PENDING_REACT_ENGINES: dict[str, Literal["legacy", "langchain"]] = {}
+PENDING_STARTED_AT: dict[str, float] = {}
+# An interrupted run that is never resumed — the user closed the tab — would
+# otherwise keep its performance record, engine choice, and checkpointer thread
+# forever. Nothing else ever removes them.
+PENDING_TTL_SECONDS = 3600.0
+
+
+def _expire_pending(now: float | None = None) -> list[str]:
+    """Drop interrupted runs that were never resumed."""
+    now = time.monotonic() if now is None else now
+    expired = [
+        thread_id
+        for thread_id, started in PENDING_STARTED_AT.items()
+        if now - started > PENDING_TTL_SECONDS
+    ]
+    for thread_id in expired:
+        _forget_pending(thread_id)
+    return expired
+
+
+def _forget_pending(thread_id: str) -> None:
+    PENDING_PERFORMANCE.pop(thread_id, None)
+    PENDING_REACT_ENGINES.pop(thread_id, None)
+    PENDING_STARTED_AT.pop(thread_id, None)
+    try:
+        GRAPH_CHECKPOINTER.delete_thread(thread_id)
+    except Exception:  # noqa: BLE001 - a thread that was never written
+        pass
 
 
 def _default_react_engine() -> Literal["legacy", "langchain"]:
@@ -141,10 +169,10 @@ def execute_agent(
     if interrupted:
         PENDING_PERFORMANCE[run_thread_id] = performance
         PENDING_REACT_ENGINES[run_thread_id] = effective_config.react_engine
+        PENDING_STARTED_AT[run_thread_id] = time.monotonic()
     else:
-        PENDING_PERFORMANCE.pop(run_thread_id, None)
-        PENDING_REACT_ENGINES.pop(run_thread_id, None)
-        GRAPH_CHECKPOINTER.delete_thread(run_thread_id)
+        _forget_pending(run_thread_id)
+    _expire_pending()
 
     return live_state, performance
 

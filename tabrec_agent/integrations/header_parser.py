@@ -4,11 +4,17 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from tabrec_agent.schemas import MainAgentConfig
 
+
+# The backend is a ThreadingHTTPServer, so two requests can parse headers at the
+# same time. Every read-modify-write of the cache runs under this lock.
+_CACHE_LOCK = threading.Lock()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_PATH = PROJECT_ROOT / ".tabrec_cache" / "header_plans.json"
@@ -88,20 +94,22 @@ def cache_header_parse_plan(
     sheet_name: str,
     plan: dict[str, Any],
 ) -> None:
-    cache = _read_cache()
-    cache[_cache_key(workbook_path, sheet_name)] = {
-        key: value for key, value in plan.items() if key != "source"
-    }
-    _write_cache(cache)
+    with _CACHE_LOCK:
+        cache = _read_cache()
+        cache[_cache_key(workbook_path, sheet_name)] = {
+            key: value for key, value in plan.items() if key != "source"
+        }
+        _write_cache(cache)
 
 
 def discard_header_parse_plan(workbook_path: Path, sheet_name: str) -> None:
-    cache = _read_cache()
-    key = _cache_key(workbook_path, sheet_name)
-    if key not in cache:
-        return
-    del cache[key]
-    _write_cache(cache)
+    with _CACHE_LOCK:
+        cache = _read_cache()
+        key = _cache_key(workbook_path, sheet_name)
+        if key not in cache:
+            return
+        del cache[key]
+        _write_cache(cache)
 
 
 def _infer_header_plan_with_model(
@@ -327,12 +335,19 @@ def _read_cache() -> dict[str, Any]:
 def _write_cache(cache: dict[str, Any]) -> None:
     path = _cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(cache, ensure_ascii=False, indent=2, default=str),
-        encoding="utf-8",
+    # A fixed ".tmp" name defeats the atomic rename: two threads write the same
+    # temporary file and each replaces the other's half-written content.
+    handle, temporary_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
     )
-    temporary.replace(path)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(cache, ensure_ascii=False, indent=2, default=str))
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _extract_json(text: str) -> dict[str, Any]:

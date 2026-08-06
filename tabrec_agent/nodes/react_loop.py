@@ -47,6 +47,78 @@ INLINE_EXPLORER_TOOLS = {
 }
 
 
+EXECUTION_MODES = (
+    "apply_exploration_report",
+    "source_selection",
+    "chart_completion",
+    "model_controller",
+    "repair_from_review",
+    "repair_plan",
+    "clarify_after_exploration",
+    "explore",
+    "deterministic",
+)
+
+
+def decide_execution_mode(
+    state: AgentState,
+    spec: QuerySpec,
+    *,
+    decision_state: AgentState | None = None,
+    source_action: ReActAction | None = None,
+) -> str:
+    """The single place that decides whether to leave the deterministic plan.
+
+    This used to be spread across three sites that overlapped but disagreed:
+    an elif chain that interleaved routing with action construction,
+    `_should_use_main_agent_controller`, and `_needs_exploration`. Changing a
+    threshold in one silently changed the others, and nothing could state when
+    the system leaves the deterministic plan — which is how the retry-budget bug
+    survived. The precedence below is the same one the elif chain implemented;
+    it is now readable in one place and testable without building an action.
+
+    Note the consequence this makes visible: `model_controller` is evaluated
+    before `explore`, and their conditions overlap almost completely, so the
+    Explorer subgraph is reachable only when the controller declines. Over the
+    full benchmark it was never chosen. That is a policy question to settle
+    separately — this function does not change it.
+    """
+    decision_state = decision_state if decision_state is not None else state
+    config = state.get("config")
+
+    if _exploration_report_needs_application(state):
+        return "apply_exploration_report"
+    if source_action is not None:
+        return "source_selection"
+    if _should_generate_chart_from_existing_result(state, spec):
+        return "chart_completion"
+    if _should_use_main_agent_controller(decision_state, spec):
+        return "model_controller"
+
+    review = state.get("artifact_review")
+    if (
+        state.get("repair_feedback")
+        and review is not None
+        and review.repair_target in {"plan", "chart"}
+    ):
+        return "repair_from_review"
+    if _needs_direct_plan_repair(state, spec):
+        return "repair_plan"
+
+    threshold = config.exploration_confidence_threshold if config else 0.6
+    if _explorer_was_used(state) and (
+        (
+            state.get("exploration_report") is not None
+            and spec.confidence < threshold
+        )
+        or _failed_execution_after_explorer(state)
+    ):
+        return "clarify_after_exploration"
+    if _needs_exploration(decision_state, spec):
+        return "explore"
+    return "deterministic"
+
+
 def plan_react_action(state: AgentState) -> dict:
     """Use the stable plan by default and enter ReAct only when evidence is weak."""
 
@@ -97,16 +169,20 @@ def plan_react_action(state: AgentState) -> dict:
             ]
 
     source_action = _model_source_action(state, spec)
-    use_main_controller = _should_use_main_agent_controller(decision_state, spec)
     review = state.get("artifact_review")
-    explorer_was_used = _explorer_was_used(state)
-    if _exploration_report_needs_application(state):
+    mode = decide_execution_mode(
+        state,
+        spec,
+        decision_state=decision_state,
+        source_action=source_action,
+    )
+    if mode == "apply_exploration_report":
         report = state["exploration_report"]
         action = _action_from_exploration_report(state, spec, report)
         updates.update(_mark_exploration_report_applied(state, report))
-    elif source_action is not None:
+    elif mode == "source_selection":
         action = source_action
-    elif _should_generate_chart_from_existing_result(state, spec):
+    elif mode == "chart_completion":
         target_index = _safe_table_index(spec.target_table_index, state)
         action = ReActAction(
             tool_name="generate_chart",
@@ -116,7 +192,7 @@ def plan_react_action(state: AgentState) -> dict:
             ),
             args={"table_index": target_index},
         )
-    elif use_main_controller:
+    elif mode == "model_controller":
         action, task_plan, controller_error = _choose_adaptive_plan_action(
             decision_state,
             spec,
@@ -131,16 +207,12 @@ def plan_react_action(state: AgentState) -> dict:
                     detail={"fallback": action.tool_name},
                 ),
             ]
-    elif (
-        state.get("repair_feedback")
-        and review is not None
-        and review.repair_target in {"plan", "chart"}
-    ):
+    elif mode == "repair_from_review":
         action = ReActAction(
             tool_name="replan",
             rationale=state["repair_feedback"],
         )
-    elif _needs_direct_plan_repair(state, spec):
+    elif mode == "repair_plan":
         action = ReActAction(
             tool_name="replan",
             rationale=(
@@ -148,14 +220,7 @@ def plan_react_action(state: AgentState) -> dict:
                 + " ".join(spec.validation_issues)
             ).strip(),
         )
-    elif explorer_was_used and (
-        (
-            state.get("exploration_report") is not None
-            and spec.confidence
-            < (config.exploration_confidence_threshold if config else 0.6)
-        )
-        or _failed_execution_after_explorer(state)
-    ):
+    elif mode == "clarify_after_exploration":
         report = state.get("exploration_report")
         action = ReActAction(
             tool_name="ask_clarification",
@@ -174,7 +239,7 @@ def plan_react_action(state: AgentState) -> dict:
                 )
             },
         )
-    elif _needs_exploration(decision_state, spec):
+    elif mode == "explore":
         if config and config.enable_spreadsheet_explorer:
             action, exploration_error, explorer_updates = (
                 _plan_inline_explorer_action(decision_state, spec)
