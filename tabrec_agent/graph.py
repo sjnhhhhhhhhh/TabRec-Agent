@@ -308,11 +308,16 @@ def build_langchain_react_graph(checkpointer=None):
         "verify_langchain_react",
         route_after_langchain_verification,
         {
-            "review": "mark_review_step",
+            # The Pro answer goes through the same answer-quality layer as
+            # legacy: its raw text is the grounded draft answer_agent rewrites,
+            # and only then is it reviewed. Skipping this was letting tool names
+            # reach the user.
+            "review": "answer_agent",
             "retry": "prepare_langchain_retry",
         },
     )
     graph.add_edge("prepare_langchain_retry", "mark_react_step")
+    graph.add_edge("answer_agent", "mark_review_step")
     graph.add_edge("mark_review_step", "review_output")
     graph.add_conditional_edges(
         "review_output",
@@ -322,8 +327,8 @@ def build_langchain_react_graph(checkpointer=None):
             "retry": "prepare_langchain_retry",
         },
     )
-    graph.add_edge("synthesize", "answer_agent")
-    graph.add_edge("answer_agent", END)
+    # Only reachable from the no-hits branch, which has no answer to rewrite.
+    graph.add_edge("synthesize", END)
     return graph.compile(checkpointer=checkpointer)
 
 

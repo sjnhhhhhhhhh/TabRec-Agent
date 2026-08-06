@@ -26,6 +26,7 @@ class RequestMetrics:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         total_tokens: int = 0,
+        cached_tokens: int = 0,
         attempts: int = 1,
         success: bool = True,
     ) -> None:
@@ -41,6 +42,9 @@ class RequestMetrics:
                     0,
                     total_tokens or prompt_tokens + completion_tokens,
                 ),
+                # DashScope's implicit context cache bills these at a discount.
+                # Counting them at full price overstates a run's real cost.
+                "cached_tokens": max(0, cached_tokens),
                 "attempts": max(1, attempts),
                 "success": success,
             }
@@ -63,6 +67,7 @@ class RequestMetrics:
         prompt_tokens = sum(call["prompt_tokens"] for call in self.llm_calls)
         completion_tokens = sum(call["completion_tokens"] for call in self.llm_calls)
         total_tokens = sum(call["total_tokens"] for call in self.llm_calls)
+        cached_tokens = sum(call.get("cached_tokens", 0) for call in self.llm_calls)
         elapsed_ms = (
             max(0, total_elapsed_ms)
             if total_elapsed_ms is not None
@@ -81,6 +86,10 @@ class RequestMetrics:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": total_tokens,
+                "cached_tokens": cached_tokens,
+                "cache_hit_rate": (
+                    round(cached_tokens / prompt_tokens, 4) if prompt_tokens else 0.0
+                ),
                 "calls": list(self.llm_calls),
             },
             "token_scope": (

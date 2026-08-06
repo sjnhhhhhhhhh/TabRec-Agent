@@ -722,6 +722,12 @@ def _chat_completion(
                     completion_tokens=completion_tokens,
                     total_tokens=_usage_int(usage, "total_tokens")
                     or prompt_tokens + completion_tokens,
+                    cached_tokens=_usage_int(
+                        usage.get("prompt_tokens_details")
+                        if isinstance(usage.get("prompt_tokens_details"), dict)
+                        else {},
+                        "cached_tokens",
+                    ),
                     attempts=attempt + 1,
                     success=True,
                 )

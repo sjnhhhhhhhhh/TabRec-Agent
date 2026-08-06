@@ -1051,6 +1051,12 @@ def _performance(
                 "prompt_tokens": int(usage.get("input_tokens") or 0),
                 "completion_tokens": int(usage.get("output_tokens") or 0),
                 "total_tokens": int(usage.get("total_tokens") or 0),
+                # DashScope's implicit context cache reports hits here. Within a
+                # run the message list only grows, so the prefix stays stable and
+                # the hit rate climbs with each step.
+                "cached_tokens": int(
+                    (usage.get("input_token_details") or {}).get("cache_read") or 0
+                ),
                 "success": True,
             }
         )
@@ -1069,6 +1075,7 @@ def _performance(
             "prompt_tokens": sum(call["prompt_tokens"] for call in calls),
             "completion_tokens": sum(call["completion_tokens"] for call in calls),
             "total_tokens": sum(call["total_tokens"] for call in calls),
+            "cached_tokens": sum(call["cached_tokens"] for call in calls),
             "calls": calls,
         },
         "token_scope": "DashScope calls made by LangChain create_agent only.",

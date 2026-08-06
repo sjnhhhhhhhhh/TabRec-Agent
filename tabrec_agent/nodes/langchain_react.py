@@ -68,6 +68,7 @@ def run_langchain_react(state: AgentState) -> dict[str, Any]:
             prompt_tokens=int(call.get("prompt_tokens") or 0),
             completion_tokens=int(call.get("completion_tokens") or 0),
             total_tokens=int(call.get("total_tokens") or 0),
+            cached_tokens=int(call.get("cached_tokens") or 0),
             success=bool(call.get("success", True)),
         )
 
