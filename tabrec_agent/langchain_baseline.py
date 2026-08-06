@@ -163,8 +163,13 @@ class ExcelToolSession:
     ) -> dict[str, Any]:
         table = self._table(table_name)
         start = max(0, int(start_row))
-        size = max(1, min(int(limit), 100))
+        size = max(1, min(int(limit), self.config.tool_preview_max_rows))
         selected = columns or table.columns
+        column_cap = self.config.tool_preview_max_columns
+        truncated_columns = 0
+        if not columns and len(selected) > column_cap:
+            truncated_columns = len(selected) - column_cap
+            selected = selected[:column_cap]
         unknown = [column for column in selected if column not in table.columns]
         if unknown:
             return {"success": False, "error": f"Unknown columns: {unknown}"}
@@ -179,6 +184,7 @@ class ExcelToolSession:
             "columns": table.columns,
             "start_row": start,
             "returned_rows": len(rows),
+            "omitted_columns": truncated_columns,
             "rows": rows,
         }
 
@@ -313,21 +319,29 @@ class ExcelToolSession:
             evidence_rows = previous_evidence[:30]
             evidence_source = "previous_tool_lineage"
         else:
-            evidence_rows = self._source_evidence_rows(limit=30)
+            evidence_rows = self._source_evidence_rows(
+                limit=self.config.tool_evidence_max_rows
+            )
             evidence_source = "source_preview"
         result = {
             "success": True,
             "result_type": output.result_type,
             "result_rows": output.result_rows,
-            # A source preview is the top of the table, not rows the analysis
-            # selected. It is reported so the model can see the shape, but it is
-            # not citable evidence and downstream prompts must not treat it as
-            # supporting the answer.
-            "evidence_rows": evidence_rows,
             "evidence_source": evidence_source,
             "evidence_explicitly_provided": output.evidence_provided,
             "truncated": output.truncated,
         }
+        if evidence_source == "source_preview":
+            # These are the table's first rows, not rows this analysis selected.
+            # Returning them as "evidence_rows" invited the agent to treat them
+            # as supporting its answer. Name them for what they are.
+            result["table_preview_rows"] = evidence_rows
+            result["evidence_note"] = (
+                "本次执行没有产生可追溯的证据行；下方仅为表格预览，不能作为答案依据。"
+                "如需证据，请在代码中显式给 evidence 赋值。"
+            )
+        else:
+            result["evidence_rows"] = evidence_rows
         self.latest_result_rows = list(output.result_rows)
         self.latest_evidence_rows = list(evidence_rows)
         return result

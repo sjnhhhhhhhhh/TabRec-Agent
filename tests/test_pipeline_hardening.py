@@ -98,3 +98,62 @@ def test_real_evidence_still_reaches_both():
 
     assert _execution_view(payload)["evidence_rows"] == payload["evidence_rows"]
     assert _review_execution_view(payload)["evidence_rows"] == payload["evidence_rows"]
+
+
+def test_rule_review_fires_without_a_query_spec():
+    """The Pro engine never builds a QuerySpec, so every operation-gated
+    deterministic check used to pass silently on that path."""
+    from tabrec_agent.nodes.output_review import _rule_review
+    from tabrec_agent.schemas import (
+        CellCitation,
+        ComputeResult,
+        FinalAnswer,
+        InputPayload,
+        MainAgentConfig,
+        RetrievalHit,
+        TaskRoute,
+    )
+
+    state = {
+        "input": InputPayload(user_query="哪个城市投资最高？"),
+        "config": MainAgentConfig(),
+        "retrieval_hits": [RetrievalHit(table_id="t", score=1.0, reason="r")],
+        "final_answer": FinalAnswer(answer="找到 12 条符合条件的记录。", confidence=0.9),
+        "compute_result": ComputeResult(
+            success=True, cited_cells=[CellCitation(table_id="t", row=1)]
+        ),
+        "tool_observations": [],
+        "retrieved_tables": [],
+        "task_route": TaskRoute(operation="lookup"),
+    }
+
+    issues, target = _rule_review(state)
+
+    assert issues == ["Lookup 只返回了记录数量，没有回答用户询问的字段。"]
+    assert target == "plan"
+
+
+def test_tool_preview_output_is_capped():
+    from tabrec_agent.langchain_baseline import ExcelToolSession
+    from tabrec_agent.schemas import MainAgentConfig, TableIR
+
+    table = TableIR(
+        table_id="t",
+        workbook_id="/tmp/w.xlsx",
+        sheet_id="s",
+        sheet_name="s",
+        cell_range="A1:Z99",
+        columns=[f"c{i}" for i in range(60)],
+        rows=[{f"c{i}": i for i in range(60)} for _ in range(50)],
+    )
+    session = ExcelToolSession(
+        [table],
+        config=MainAgentConfig(tool_preview_max_rows=5, tool_preview_max_columns=8),
+    )
+
+    result = session.inspect_table("table_0", limit=100)
+
+    # Tool output is re-sent on every later step, so its size is paid repeatedly.
+    assert result["returned_rows"] == 5
+    assert len(result["rows"][0]) == 8
+    assert result["omitted_columns"] == 52

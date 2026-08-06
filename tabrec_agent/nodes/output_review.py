@@ -171,6 +171,21 @@ def prepare_answer_repair(state: AgentState) -> dict:
     }
 
 
+def _effective_operation(state: AgentState) -> str:
+    """The task type, whichever engine produced it.
+
+    Every deterministic review check used to be gated on `query_spec.operation`.
+    The Pro engine never builds a QuerySpec, so all of them silently passed —
+    "找到 12 条符合条件的记录", the first bug this project ever found, sailed
+    through Pro's rule review. task_route is set by both graphs.
+    """
+    spec = state.get("query_spec")
+    if spec is not None and spec.operation:
+        return str(spec.operation)
+    route = state.get("task_route")
+    return str(getattr(route, "operation", "") or "")
+
+
 def _rule_review(state: AgentState) -> tuple[list[str], str]:
     if not state.get("retrieval_hits"):
         return [], "none"
@@ -192,11 +207,12 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         and observation.tool_name == "run_pandas_sandbox"
         and observation.success
     )
-    if spec and spec.operation == "lookup" and not sandbox_execution:
+    operation = _effective_operation(state)
+    if operation == "lookup" and not sandbox_execution:
         if re.fullmatch(r"找到\s*\d+\s*条符合条件的记录。?", answer):
             return ["Lookup 只返回了记录数量，没有回答用户询问的字段。"], "plan"
 
-    if spec and spec.operation == "analyze":
+    if operation == "analyze":
         if observation is None or observation.tool_name not in {
             "analyze_relationship",
             "build_summary_evidence",
@@ -211,7 +227,7 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
         or data.get("evidence_rows")
         or []
     )
-    if spec and spec.operation == "lookup" and not sandbox_execution:
+    if spec and operation == "lookup" and not sandbox_execution:
         answer_columns = data.get("answer_columns") or spec.answer_columns
         legacy_answer_column = (
             data.get("value_column") or spec.value_column or spec.metric

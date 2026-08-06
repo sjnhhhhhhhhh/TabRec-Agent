@@ -43,15 +43,18 @@ def test_tool_session_falls_back_to_provenance_bearing_source_rows() -> None:
 
     assert output["result_rows"][0] == {"省份": "上海市", "数量": 2}
     assert output["evidence_source"] == "source_preview"
-    assert [row["项目名称"] for row in output["evidence_rows"]] == [
+    # A preview is not evidence: it must not be offered under that name.
+    assert "evidence_rows" not in output
+    assert "不能作为答案依据" in output["evidence_note"]
+    assert [row["项目名称"] for row in output["table_preview_rows"]] == [
         "项目A",
         "项目B",
         "项目C",
     ]
-    assert [row["_source_row"] for row in output["evidence_rows"]] == [2, 3, 4]
+    assert [row["_source_row"] for row in output["table_preview_rows"]] == [2, 3, 4]
     assert all(
         row["_source_table_id"] == "buildings:Sheet1"
-        for row in output["evidence_rows"]
+        for row in output["table_preview_rows"]
     )
 
 
@@ -66,5 +69,8 @@ evidence = result
 
     assert output["evidence_explicitly_provided"] is True
     assert output["evidence_source"] == "source_preview"
-    assert "数量" not in output["evidence_rows"][0]
-    assert output["evidence_rows"][0]["项目名称"] == "项目A"
+    # A preview is not evidence: it must not be offered under that name.
+    assert "evidence_rows" not in output
+    assert "不能作为答案依据" in output["evidence_note"]
+    assert "数量" not in output["table_preview_rows"][0]
+    assert output["table_preview_rows"][0]["项目名称"] == "项目A"
