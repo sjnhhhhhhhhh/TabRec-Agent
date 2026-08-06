@@ -1,4 +1,5 @@
 from tabrec_agent.charting import chart_data_is_renderable
+from tabrec_agent.nodes.output_review import evidence_issues
 from tabrec_agent.schemas import VerificationResult
 from tabrec_agent.state import AgentState
 
@@ -62,10 +63,20 @@ def verify(state: AgentState) -> dict:
             )
         }
 
+    issues = evidence_issues(state)
+    if issues:
+        return {
+            "verification": VerificationResult(
+                passed=False,
+                reason="；".join(issues),
+                retry_target="react_loop",
+            )
+        }
+
     return {
         "verification": VerificationResult(
             passed=True,
-            reason="Mock verification passed.",
+            reason="Execution result and evidence checks passed.",
             retry_target="none",
         )
     }

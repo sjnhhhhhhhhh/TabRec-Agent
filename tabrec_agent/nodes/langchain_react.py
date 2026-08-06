@@ -160,6 +160,18 @@ def verify_langchain_react(state: AgentState) -> dict[str, Any]:
                 retry_target="react_loop",
             )
         }
+    from tabrec_agent.nodes.output_review import evidence_issues
+
+    issues = evidence_issues(state)
+    if issues:
+        return {
+            "verification": VerificationResult(
+                passed=False,
+                reason="；".join(issues),
+                retry_target="react_loop",
+            )
+        }
+
     return {
         "verification": VerificationResult(
             passed=True,

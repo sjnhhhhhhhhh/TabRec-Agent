@@ -180,3 +180,51 @@ def test_citation_requirement_can_be_disabled_for_comparison_runs():
     )["verification"]
 
     assert verification.passed is True
+
+
+def test_citations_reach_the_frontend_payload():
+    """These never left the graph, so the UI invented its own from chunk ids."""
+    from backend import _citation_payload
+    from tabrec_agent.schemas import FinalAnswer
+
+    table = _table(0)
+    payload = _citation_payload(
+        {
+            "final_answer": FinalAnswer(
+                answer="上海",
+                confidence=0.9,
+                citations=[CellCitation(table_id=table.table_id, row=7, column="投资")],
+            ),
+            "retrieved_tables": [table],
+        }
+    )
+
+    assert payload == [
+        {
+            "table_id": table.table_id,
+            "workbook": "wb.xlsx",
+            "sheet": "sheet0",
+            "row": 7,
+            "column": "投资",
+            "value": None,
+        }
+    ]
+
+
+def test_citation_payload_falls_back_to_the_compute_result():
+    from backend import _citation_payload
+    from tabrec_agent.schemas import ComputeResult
+
+    table = _table(0)
+    payload = _citation_payload(
+        {
+            "compute_result": ComputeResult(
+                success=True,
+                cited_cells=[CellCitation(table_id=table.table_id, row=3)],
+            ),
+            "retrieved_tables": [table],
+        }
+    )
+
+    assert payload[0]["row"] == 3
+    assert payload[0]["sheet"] == "sheet0"

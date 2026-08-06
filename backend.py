@@ -603,6 +603,9 @@ def _state_to_response(
         "react_engine": react_engine,
         "operation": getattr(route, "operation", "unknown"),
         "answer": final_answer.answer,
+        # Verified row-level provenance. The frontend previously invented its own
+        # "citations" from retrieval chunk ids because these never left the graph.
+        "citations": _citation_payload(state),
         "turn_context": _turn_context_payload(state),
         "selected_table": _selected_table(table),
         "retrieval": _retrieval_payload(state),
@@ -626,6 +629,35 @@ def _state_to_response(
             "visualization_html": _visualization_html(state),
         },
     }
+
+
+def _citation_payload(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Row-level citations, resolved to a workbook and sheet the user can open."""
+    final = state.get("final_answer")
+    citations = list(getattr(final, "citations", None) or [])
+    if not citations:
+        result = state.get("compute_result")
+        citations = list(getattr(result, "cited_cells", None) or [])
+    tables = {
+        getattr(table, "table_id", ""): table
+        for table in state.get("retrieved_tables") or []
+    }
+    payload: list[dict[str, Any]] = []
+    for item in citations[:30]:
+        table = tables.get(item.table_id)
+        payload.append(
+            {
+                "table_id": item.table_id,
+                "workbook": Path(getattr(table, "workbook_id", "")).name
+                if table is not None
+                else "",
+                "sheet": getattr(table, "sheet_name", "") if table is not None else "",
+                "row": item.row,
+                "column": item.column,
+                "value": item.value,
+            }
+        )
+    return payload
 
 
 def _selected_table(table: Any) -> dict[str, Any] | None:

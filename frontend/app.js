@@ -890,6 +890,24 @@ function normalizeRows(rawRows, fallbackColumns = []) {
 }
 
 function buildCitations(data) {
+  // Verified row-level provenance from the agent. Prefer it over the guesses
+  // below, which are derived from retrieval chunks rather than executed rows.
+  if (Array.isArray(data.citations) && data.citations.length) {
+    return Array.from(
+      new Set(
+        data.citations.map((item) => {
+          const where = [item.workbook, item.sheet].filter(Boolean).join(" / ");
+          const cell = [
+            item.row != null ? `第 ${item.row} 行` : "",
+            item.column || "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return [where, cell].filter(Boolean).join(" · ") || item.table_id;
+        }),
+      ),
+    ).slice(0, 8);
+  }
   const citations = [];
   if (data.selected_table) {
     const selected = data.selected_table;

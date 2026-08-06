@@ -186,6 +186,38 @@ def _effective_operation(state: AgentState) -> str:
     return str(getattr(route, "operation", "") or "")
 
 
+def evidence_issues(state: AgentState) -> list[str]:
+    """Data-level problems that are visible as soon as execution finishes.
+
+    These used to run only in output_review, at the very end of the graph. By
+    then a bad result has already been synthesized, rewritten and reviewed, and
+    repairing it costs a whole extra round — which is how a repair could end up
+    destroying a usable answer. They are checked at verify time now.
+
+    Answer-shaped checks cannot move here: verify runs before synthesize, so
+    there is no answer yet. Those stay in _rule_review.
+    """
+    observation = _latest_execution_observation(state)
+    if observation is None:
+        return []
+    data = observation.data
+    rows = data.get("rows") or data.get("result_rows") or data.get("evidence_rows") or []
+    issues: list[str] = []
+    if rows and isinstance(rows[0], dict):
+        columns = list(rows[0].keys())
+        if columns and all(
+            re.fullmatch(r"column_\d+(?:_\d+)?", str(col)) for col in columns
+        ):
+            issues.append("证据表仍然只有占位列名，无法向用户解释字段含义。")
+    payload = state.get("input")
+    requested_top_k = _requested_top_k(payload.user_query) if payload else None
+    if requested_top_k and rows and len(rows) < requested_top_k:
+        issues.append(
+            f"用户要求前 {requested_top_k} 项，但当前结果只有 {len(rows)} 项。"
+        )
+    return issues
+
+
 def _rule_review(state: AgentState) -> tuple[list[str], str]:
     if not state.get("retrieval_hits"):
         return [], "none"
