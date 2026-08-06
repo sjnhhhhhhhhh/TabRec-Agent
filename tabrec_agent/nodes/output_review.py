@@ -171,6 +171,60 @@ def prepare_answer_repair(state: AgentState) -> dict:
     }
 
 
+_NUMBER = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _numbers_in(text: str) -> list[float]:
+    values = []
+    for raw in _NUMBER.findall(str(text)):
+        try:
+            values.append(float(raw.replace(",", "")))
+        except ValueError:
+            continue
+    return values
+
+
+def _ungrounded_answer_numbers(
+    answer: str,
+    rows: list[dict[str, Any]],
+    data: dict[str, Any],
+) -> list[str]:
+    """Numbers a lookup answer states that appear nowhere in what it executed.
+
+    A lookup reports a value read from the table, so every number it quotes
+    should be findable in the result. This is the engine-agnostic half of the
+    old "Lookup 匹配行没有产生非空答案值" check, which needed a QuerySpec and so
+    never ran on the Pro path.
+
+    Deliberately lenient — it reports only when *no* stated number is grounded,
+    and accepts the row count, since answers legitimately say "共 N 条". A
+    reformatted value (1709.107143 written as 1709.11) matches within tolerance.
+    """
+    stated = _numbers_in(answer)
+    if not stated:
+        return []
+    grounded = {float(len(rows))}
+    for key in ("rows", "result_rows", "evidence_rows", "answer_rows", "matched_rows_full"):
+        for row in data.get(key) or []:
+            if not isinstance(row, dict):
+                continue
+            for name, value in row.items():
+                if str(name).startswith("_"):
+                    continue
+                grounded.update(_numbers_in(value))
+    if not grounded:
+        return []
+    unmatched = [
+        value
+        for value in stated
+        if not any(abs(value - known) <= max(0.01, abs(known) * 0.001) for known in grounded)
+    ]
+    # Only complain when the answer is entirely unsupported.
+    if len(unmatched) < len(stated):
+        return []
+    return [f"{value:g}" for value in unmatched[:4]]
+
+
 def _effective_operation(state: AgentState) -> str:
     """The task type, whichever engine produced it.
 
@@ -209,6 +263,14 @@ def evidence_issues(state: AgentState) -> list[str]:
             re.fullmatch(r"column_\d+(?:_\d+)?", str(col)) for col in columns
         ):
             issues.append("证据表仍然只有占位列名，无法向用户解释字段含义。")
+    if rows and isinstance(rows[0], dict) and not any(
+        value not in (None, "")
+        for row in rows
+        if isinstance(row, dict)
+        for key, value in row.items()
+        if not str(key).startswith("_")
+    ):
+        issues.append("执行结果的所有字段都是空值，无法作为答案依据。")
     payload = state.get("input")
     requested_top_k = _requested_top_k(payload.user_query) if payload else None
     if requested_top_k and rows and len(rows) < requested_top_k:
@@ -285,6 +347,13 @@ def _rule_review(state: AgentState) -> tuple[list[str], str]:
             for column in answer_columns
         ):
             return ["Lookup 匹配行没有产生非空答案值。"], "plan"
+    if operation == "lookup":
+        ungrounded = _ungrounded_answer_numbers(answer, evidence_rows, data)
+        if ungrounded:
+            return [
+                "答案中的数值 " + "、".join(ungrounded) + " 在执行结果里找不到对应值。"
+            ], "plan"
+
     if evidence_rows:
         columns = list(evidence_rows[0].keys())
         if columns and all(re.fullmatch(r"column_\d+(?:_\d+)?", col) for col in columns):

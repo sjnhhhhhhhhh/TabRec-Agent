@@ -184,3 +184,88 @@ def test_no_column_list_reaching_the_planner_is_truncated():
     card = _card_from_chunk(table, {"text": "x"}, 0.9)
 
     assert card.columns == columns
+
+
+def _lookup_state(answer: str, rows: list[dict]) -> dict:
+    from tabrec_agent.schemas import (
+        CellCitation,
+        ComputeResult,
+        FinalAnswer,
+        InputPayload,
+        MainAgentConfig,
+        RetrievalHit,
+        TaskRoute,
+        ToolObservation,
+    )
+
+    return {
+        "input": InputPayload(user_query="稻壳15在7月的收入是多少？"),
+        "config": MainAgentConfig(),
+        "retrieval_hits": [RetrievalHit(table_id="t", score=1.0, reason="r")],
+        "final_answer": FinalAnswer(answer=answer, confidence=0.9),
+        "compute_result": ComputeResult(
+            success=True, cited_cells=[CellCitation(table_id="t", row=1)]
+        ),
+        "task_route": TaskRoute(operation="lookup"),
+        "retrieved_tables": [],
+        "tool_observations": [
+            ToolObservation(
+                tool_name="run_pandas_sandbox",
+                success=True,
+                message="ok",
+                data={"success": True, "result_rows": rows},
+            )
+        ],
+    }
+
+
+def test_a_lookup_number_absent_from_the_result_is_rejected():
+    """The engine-agnostic half of a check that needed a QuerySpec, so it never
+    ran on the Pro path at all."""
+    from tabrec_agent.nodes.output_review import _rule_review
+
+    issues, target = _rule_review(
+        _lookup_state("收入为 -9999.5。", [{"收入": -1709.107143}])
+    )
+
+    assert "找不到对应值" in issues[0]
+    assert target == "plan"
+
+
+def test_a_reformatted_value_still_counts_as_grounded():
+    from tabrec_agent.nodes.output_review import _rule_review
+
+    issues, _ = _rule_review(
+        _lookup_state("收入为 -1709.11。", [{"收入": -1709.107143}])
+    )
+
+    assert issues == []
+
+
+def test_a_row_count_counts_as_grounded():
+    from tabrec_agent.nodes.output_review import _rule_review
+
+    issues, _ = _rule_review(_lookup_state("共 2 条记录。", [{"a": "x"}, {"a": "y"}]))
+
+    assert issues == []
+
+
+def test_a_partly_grounded_answer_is_left_alone():
+    """Lenient by design: only a wholly unsupported answer is reported."""
+    from tabrec_agent.nodes.output_review import _rule_review
+
+    issues, _ = _rule_review(
+        _lookup_state("2024 年为 120，同比增长 8%。", [{"投资": 120}])
+    )
+
+    assert issues == []
+
+
+def test_all_empty_result_fields_are_caught_at_verify_time():
+    from tabrec_agent.nodes.output_review import evidence_issues
+
+    state = _lookup_state("上海", [{"_source_row": 3, "城市": None, "投资": ""}])
+
+    assert evidence_issues(state) == [
+        "执行结果的所有字段都是空值，无法作为答案依据。"
+    ]
