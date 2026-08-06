@@ -1153,7 +1153,7 @@ def _normalize_source_candidate_ids(
 
 def _column_hints(table: TableIR) -> list[dict[str, Any]]:
     hints = []
-    for column in table.columns[:24]:
+    for column in table.columns:
         values = [
             row.get(column)
             for row in table.rows[:30]
@@ -1186,7 +1186,7 @@ def choose_exploration_action(
             "workbook": Path(table.workbook_id).name,
             "sheet": table.sheet_name,
             "title": table.title,
-            "columns": table.columns[:24],
+            "columns": table.columns,
             "sample_rows": _safe_preview_rows(table.rows, 2),
         }
         for index, table in enumerate(tables[:8])
@@ -1532,8 +1532,10 @@ def _safe_preview_rows(
 ) -> list[dict[str, Any]]:
     return [
         {
+            # Never drop columns: a plan built on a partly visible header is a
+            # plan built on names that do not mean what the model thinks.
             str(key): _truncate_json_value(value, 180)
-            for key, value in list(row.items())[:24]
+            for key, value in row.items()
         }
         for row in rows[:limit]
     ]

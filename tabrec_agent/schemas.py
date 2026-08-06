@@ -110,7 +110,6 @@ class MainAgentConfig(BaseModel):
     # Tool output enters the message history and is re-sent on every later step,
     # so its size is paid once per remaining step of the run.
     tool_preview_max_rows: int = Field(default=20, ge=1, le=200)
-    tool_preview_max_columns: int = Field(default=40, ge=4, le=500)
     tool_evidence_max_rows: int = Field(default=30, ge=1, le=200)
     react_history_max_chars: int = Field(default=60000, ge=2000, le=400000)
     react_history_tool_content_limit: int = Field(default=4000, ge=500, le=20000)

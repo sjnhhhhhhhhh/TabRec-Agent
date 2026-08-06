@@ -133,7 +133,7 @@ def test_rule_review_fires_without_a_query_spec():
     assert target == "plan"
 
 
-def test_tool_preview_output_is_capped():
+def test_tool_preview_bounds_rows_but_never_columns():
     from tabrec_agent.langchain_baseline import ExcelToolSession
     from tabrec_agent.schemas import MainAgentConfig, TableIR
 
@@ -147,13 +147,40 @@ def test_tool_preview_output_is_capped():
         rows=[{f"c{i}": i for i in range(60)} for _ in range(50)],
     )
     session = ExcelToolSession(
-        [table],
-        config=MainAgentConfig(tool_preview_max_rows=5, tool_preview_max_columns=8),
+        [table], config=MainAgentConfig(tool_preview_max_rows=5)
     )
 
     result = session.inspect_table("table_0", limit=100)
 
-    # Tool output is re-sent on every later step, so its size is paid repeatedly.
+    # Rows are the size lever: tool output is re-sent on every later step.
     assert result["returned_rows"] == 5
-    assert len(result["rows"][0]) == 8
-    assert result["omitted_columns"] == 52
+    # Columns are not. A partly visible header is what makes an agent plan on
+    # names that do not mean what it thinks.
+    assert len(result["rows"][0]) == 60
+    assert result["columns"] == table.columns
+
+
+def test_no_column_list_reaching_the_planner_is_truncated():
+    """README: "TableCard.columns 和 TableIR.columns 是完整列名".
+
+    Several call sites sliced these to [:24], so on a wide sheet the planner
+    could not see columns 25+ at all — 2.9% of benchmark target tables are
+    wider than that, the widest at 373 columns.
+    """
+    from tabrec_agent.integrations.mimo_rag import _card_from_chunk
+    from tabrec_agent.schemas import TableIR
+
+    columns = [f"c{i}" for i in range(60)]
+    table = TableIR(
+        table_id="t",
+        workbook_id="/tmp/w.xlsx",
+        sheet_id="s",
+        sheet_name="s",
+        cell_range="A1:BH2",
+        columns=columns,
+        rows=[{c: 1 for c in columns}],
+    )
+
+    card = _card_from_chunk(table, {"text": "x"}, 0.9)
+
+    assert card.columns == columns

@@ -614,7 +614,9 @@ def _card_from_chunk(table: TableIR, chunk: dict[str, Any], score: float) -> Tab
         workbook_id=table.workbook_id,
         sheet_name=table.sheet_name,
         title=table.title,
-        columns=table.columns[:24],
+        # README states TableCard.columns is the complete column list, and the
+        # planner plans against it. Truncating it here made columns 25+ invisible.
+        columns=table.columns,
         summary=str(chunk.get("text", ""))[:800],
         keywords=list(_tokens(str(chunk.get("lexical_text") or chunk.get("text") or "")))[:20],
         sample_rows=table.rows[:3],

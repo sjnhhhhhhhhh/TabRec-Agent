@@ -164,12 +164,10 @@ class ExcelToolSession:
         table = self._table(table_name)
         start = max(0, int(start_row))
         size = max(1, min(int(limit), self.config.tool_preview_max_rows))
+        # Columns are never truncated. A partly visible header is exactly what
+        # makes an agent plan on names that do not mean what it thinks; row
+        # count is the size lever, column count is not negotiable.
         selected = columns or table.columns
-        column_cap = self.config.tool_preview_max_columns
-        truncated_columns = 0
-        if not columns and len(selected) > column_cap:
-            truncated_columns = len(selected) - column_cap
-            selected = selected[:column_cap]
         unknown = [column for column in selected if column not in table.columns]
         if unknown:
             return {"success": False, "error": f"Unknown columns: {unknown}"}
@@ -184,7 +182,6 @@ class ExcelToolSession:
             "columns": table.columns,
             "start_row": start,
             "returned_rows": len(rows),
-            "omitted_columns": truncated_columns,
             "rows": rows,
         }
 
