@@ -146,6 +146,19 @@ def verify_langchain_react(state: AgentState) -> dict[str, Any]:
                 retry_target="react_loop",
             )
         }
+    config = state.get("config")
+    if (config is None or config.require_source_citations) and not result.cited_cells:
+        return {
+            "verification": VerificationResult(
+                passed=False,
+                reason=(
+                    "The answer cites no source row that can be traced back to a "
+                    "workbook. Use run_pandas_analysis with explicit `evidence` "
+                    "rows, or search the table, before answering."
+                ),
+                retry_target="react_loop",
+            )
+        }
     return {
         "verification": VerificationResult(
             passed=True,
@@ -205,20 +218,52 @@ def _source_citations(
     tables: list[Any],
     observations: list[ToolObservation],
 ) -> list[CellCitation]:
+    """Cite the rows the agent actually used, attributed to their real source table.
+
+    Every row the tool session hands out carries `_source_table_id` and
+    `_source_row`, so attribution is read from the row itself rather than guessed
+    from the candidate order. When nothing traceable was used the result is empty
+    on purpose: verify then reports an ungrounded answer instead of accepting a
+    placeholder citation.
+    """
+    known = {table.table_id for table in tables}
+    handles = {f"table_{index}": table for index, table in enumerate(tables)}
+    seen: set[tuple[str, int]] = set()
     cited: list[CellCitation] = []
-    for index, table in enumerate(tables[:3]):
-        row = None
-        for observation in reversed(observations):
-            evidence = observation.data.get("evidence_rows") or []
-            if evidence and isinstance(evidence[0], dict):
-                source_row = evidence[0].get("_source_row")
-                if isinstance(source_row, int):
-                    row = source_row
-                    break
-        cited.append(CellCitation(table_id=table.table_id, row=row))
-        if index == 0 and row is not None:
-            break
-    return cited
+
+    def add(table_id: Any, row: Any) -> None:
+        if not isinstance(row, int) or str(table_id) not in known:
+            return
+        key = (str(table_id), row)
+        if key in seen:
+            return
+        seen.add(key)
+        cited.append(CellCitation(table_id=str(table_id), row=row))
+
+    for observation in observations:
+        if not observation.success:
+            continue
+        data = observation.data
+        # A source preview is whatever happened to sit at the top of the table,
+        # not evidence the agent selected; citing it would launder the check.
+        if data.get("evidence_source") != "source_preview":
+            for row in data.get("evidence_rows") or []:
+                if isinstance(row, dict):
+                    add(row.get("_source_table_id"), row.get("_source_row"))
+        if observation.tool_name == "derive_dimension":
+            for row in data.get("rows") or []:
+                if isinstance(row, dict):
+                    add(row.get("_source_table_id"), row.get("_source_row"))
+        if observation.tool_name == "search_rows":
+            table = handles.get(str(data.get("table")))
+            if table is not None:
+                data_start = int(table.metadata.get("data_start_row") or 1)
+                for match in data.get("matches") or []:
+                    if isinstance(match, dict):
+                        index = match.get("row")
+                        if isinstance(index, int):
+                            add(table.table_id, data_start + index)
+    return cited[:30]
 
 
 def _failed(state: AgentState, message: str) -> dict[str, Any]:

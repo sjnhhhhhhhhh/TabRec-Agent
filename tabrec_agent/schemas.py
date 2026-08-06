@@ -105,6 +105,7 @@ class MainAgentConfig(BaseModel):
     source_selector_max_steps: int = Field(default=2, ge=1, le=4)
     enable_pandas_sandbox: bool = True
     pandas_sandbox_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
+    require_source_citations: bool = True
     react_keep_history_on_retry: bool = True
     react_history_max_chars: int = Field(default=60000, ge=2000, le=400000)
     react_history_tool_content_limit: int = Field(default=4000, ge=500, le=20000)
