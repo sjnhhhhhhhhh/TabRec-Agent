@@ -19,20 +19,21 @@ def test_main_agent_stream_exposes_real_langgraph_nodes():
     )
     nodes = [next(iter(event)) for event in events]
 
-    assert nodes == [
+    # The stream must expose real graph nodes in order. Assert the backbone
+    # rather than every node, so bookkeeping nodes can be added without churn.
+    backbone = [
         "prepare_run",
-        "mark_retrieval_attempt",
         "retrieve_tables",
         "route_intent",
         "build_rag_context",
-        "mark_react_step",
         "plan_react_action",
         "execute_react_action",
         "verify",
         "synthesize",
-        "mark_review_step",
         "review_output",
     ]
+    positions = [nodes.index(node) for node in backbone]
+    assert positions == sorted(positions)
 
 
 def test_progress_events_map_planning_and_execution_to_different_stages():

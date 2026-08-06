@@ -198,6 +198,7 @@ def phase_for_node(node_name: str) -> str:
         "build_rag_context",
         "select_source_with_react",
         "resolve_source_selection",
+        "mark_react_attempt",
         "mark_react_step",
         "plan_react_action",
         "prepare_output_repair",

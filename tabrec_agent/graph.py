@@ -9,6 +9,7 @@ from .nodes import (
     execute_react_action,
     mark_compute_attempt,
     mark_direct_compute_attempt,
+    mark_react_attempt,
     mark_react_step,
     mark_review_step,
     mark_retrieval_attempt,
@@ -185,6 +186,7 @@ def build_react_graph(checkpointer=None):
     graph.add_node("resolve_retrieval_ambiguity", resolve_retrieval_ambiguity)
     graph.add_node("route_intent", route_intent)
     graph.add_node("build_rag_context", build_rag_context)
+    graph.add_node("mark_react_attempt", mark_react_attempt)
     graph.add_node("mark_react_step", mark_react_step)
     graph.add_node("plan_react_action", plan_react_action)
     graph.add_node("execute_react_action", execute_react_action)
@@ -211,7 +213,8 @@ def build_react_graph(checkpointer=None):
     )
     graph.add_edge("resolve_retrieval_ambiguity", "route_intent")
     graph.add_edge("route_intent", "build_rag_context")
-    graph.add_edge("build_rag_context", "mark_react_step")
+    graph.add_edge("build_rag_context", "mark_react_attempt")
+    graph.add_edge("mark_react_attempt", "mark_react_step")
     graph.add_edge("mark_react_step", "plan_react_action")
     graph.add_edge("plan_react_action", "execute_react_action")
     graph.add_conditional_edges(
@@ -227,8 +230,8 @@ def build_react_graph(checkpointer=None):
         route_after_verification,
         {
             "retry_retrieval": "mark_retrieval_attempt",
-            "retry_compute": "mark_react_step",
-            "retry_react": "mark_react_step",
+            "retry_compute": "mark_react_attempt",
+            "retry_react": "mark_react_attempt",
             "finish": "synthesize",
         },
     )
@@ -245,7 +248,7 @@ def build_react_graph(checkpointer=None):
         },
     )
     graph.add_edge("prepare_answer_repair", "synthesize")
-    graph.add_edge("prepare_output_repair", "mark_react_step")
+    graph.add_edge("prepare_output_repair", "mark_react_attempt")
 
     return graph.compile(checkpointer=checkpointer)
 

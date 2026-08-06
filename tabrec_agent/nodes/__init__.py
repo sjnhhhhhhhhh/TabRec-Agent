@@ -10,6 +10,7 @@ from .direct_compute import direct_compute
 from .orchestration import (
     mark_compute_attempt,
     mark_direct_compute_attempt,
+    mark_react_attempt,
     mark_react_step,
     mark_review_step,
     mark_retrieval_attempt,
@@ -40,6 +41,7 @@ __all__ = [
     "direct_compute",
     "mark_compute_attempt",
     "mark_direct_compute_attempt",
+    "mark_react_attempt",
     "mark_react_step",
     "mark_review_step",
     "mark_retrieval_attempt",

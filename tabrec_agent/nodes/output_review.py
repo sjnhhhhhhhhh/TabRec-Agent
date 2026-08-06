@@ -140,6 +140,12 @@ def prepare_output_repair(state: AgentState) -> dict:
     ]
     return {
         "repair_feedback": review.reason,
+        # Keep the answer this repair is trying to improve on. If the repair
+        # attempt ends without an executable result, synthesize restores it
+        # instead of degrading to "no data was obtained".
+        "repair_baseline_answer": (
+            state.get("repair_baseline_answer") or state.get("final_answer")
+        ),
         "compute_result": None,
         "verification": None,
         "final_answer": None,

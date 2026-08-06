@@ -61,10 +61,18 @@ def plan_react_action(state: AgentState) -> dict:
         )
         return _planned_action(state, action, updates)
 
-    if state.get("react_step", 0) > (config.react_max_steps if config else 6):
+    step_limit = config.react_max_steps if config else 8
+    total_limit = config.react_total_max_steps if config else 16
+    if state.get("react_step", 0) > step_limit:
         action = ReActAction(
             tool_name="finish",
-            rationale="Reached max ReAct steps.",
+            rationale="Reached max ReAct steps for this attempt.",
+        )
+        return _planned_action(state, action, updates)
+    if state.get("react_total_steps", 0) > total_limit:
+        action = ReActAction(
+            tool_name="finish",
+            rationale="Reached the run-wide ReAct step budget.",
         )
         return _planned_action(state, action, updates)
 

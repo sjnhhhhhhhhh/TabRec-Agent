@@ -42,6 +42,8 @@ class AgentState(TypedDict, total=False):
     rag_context: RAGContext
     task_route: TaskRoute
     react_step: int
+    react_total_steps: int
+    repair_baseline_answer: FinalAnswer
     pending_action: ReActAction
     tool_observations: list[ToolObservation]
     explorer_observations: list[ExplorerObservation]

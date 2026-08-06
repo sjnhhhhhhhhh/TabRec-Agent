@@ -70,6 +70,9 @@ class MainAgentConfig(BaseModel):
     react_engine: Literal["legacy", "langchain"] = "legacy"
     max_retries: int = 2
     react_max_steps: int = 8
+    # Steps inside one attempt restart on every retry, so a run-wide ceiling keeps
+    # the total number of graph nodes under graph_recursion_limit.
+    react_total_max_steps: int = Field(default=12, ge=1, le=200)
     output_review_max_steps: int = 2
     compute_max_steps: int = 6
     planner_provider: Literal["auto", "dashscope", "rule"] = "auto"

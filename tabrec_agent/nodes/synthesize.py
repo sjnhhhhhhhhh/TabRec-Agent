@@ -21,6 +21,22 @@ def synthesize(state: AgentState) -> dict:
     result = state.get("compute_result")
     verification = state.get("verification")
     if result is None:
+        baseline = state.get("repair_baseline_answer")
+        if baseline is not None:
+            # A repair attempt wiped the execution artifacts and could not rebuild
+            # them. The pre-repair answer is imperfect but grounded, so it still
+            # beats telling the user nothing was found.
+            return {
+                "final_answer": baseline.model_copy(
+                    update={
+                        "confidence": min(baseline.confidence, 0.5),
+                        "warnings": [
+                            *baseline.warnings,
+                            "输出修复未能重建结果，已保留修复前的答案。",
+                        ],
+                    }
+                )
+            }
         return {
             "final_answer": FinalAnswer(
                 answer="已经找到候选表格，但目前还没有取得足以回答问题的数据。",
