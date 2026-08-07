@@ -1,0 +1,85 @@
+{
+  "name": "mimo_low_composite_15_per_type",
+  "rule": "Exclude Edit. Keep low-composite samples only: exact meta_operation_list is Lookup, Lookup+Calculate, Lookup+Compare, Reasoning, or Lookup+Visualize/Visualize.",
+  "categories": {
+    "Lookup": {
+      "candidates": 303,
+      "selected": 15,
+      "language_counts": {
+        "chinese": 8,
+        "english": 7
+      },
+      "operation_combos": {
+        "Lookup": 15
+      },
+      "table_difficulty_counts": {
+        "simple table": 15
+      }
+    },
+    "Calculate": {
+      "candidates": 460,
+      "selected": 15,
+      "language_counts": {
+        "chinese": 8,
+        "english": 7
+      },
+      "operation_combos": {
+        "Calculate+Lookup": 15
+      },
+      "table_difficulty_counts": {
+        "simple table": 15
+      }
+    },
+    "Compare": {
+      "candidates": 203,
+      "selected": 15,
+      "language_counts": {
+        "chinese": 8,
+        "english": 7
+      },
+      "operation_combos": {
+        "Compare+Lookup": 15
+      },
+      "table_difficulty_counts": {
+        "simple table": 15
+      }
+    },
+    "Reasoning": {
+      "candidates": 91,
+      "selected": 15,
+      "language_counts": {
+        "chinese": 8,
+        "english": 7
+      },
+      "operation_combos": {
+        "Reasoning": 15
+      },
+      "table_difficulty_counts": {
+        "simple table": 15
+      }
+    },
+    "Visualize": {
+      "candidates": 37,
+      "selected": 15,
+      "language_counts": {
+        "chinese": 15
+      },
+      "operation_combos": {
+        "Visualize": 1,
+        "Lookup+Visualize": 14
+      },
+      "table_difficulty_counts": {
+        "simple table": 15
+      }
+    }
+  },
+  "total_selected": 75,
+  "language_counts": {
+    "chinese": 47,
+    "english": 28
+  },
+  "operation_count_per_sample": {
+    "1": 31,
+    "2": 44
+  }
+}

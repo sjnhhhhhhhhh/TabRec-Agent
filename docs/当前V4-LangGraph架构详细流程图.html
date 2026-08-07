@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TabRec Agent V4 架构详细流程图</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172033;
+      --muted: #667085;
+      --line: #d9e1ec;
+      --surface: #ffffff;
+      --page: #f4f6f9;
+      --blue: #2563eb;
+      --green: #07865f;
+      --orange: #c65d18;
+      --violet: #7357c7;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--page);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .shell {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+    nav {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      padding: 28px 20px;
+      border-right: 1px solid var(--line);
+      background: #fff;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 30px;
+      font-weight: 750;
+    }
+    .mark {
+      display: grid;
+      width: 34px;
+      height: 34px;
+      place-items: center;
+      border-radius: 7px;
+      color: #fff;
+      background: #172033;
+    }
+    nav a {
+      display: block;
+      margin: 3px 0;
+      padding: 10px 12px;
+      border-radius: 6px;
+      color: #475467;
+      font-size: 14px;
+      text-decoration: none;
+    }
+    nav a:hover { color: var(--blue); background: #eff5ff; }
+    nav .meta {
+      position: absolute;
+      right: 20px;
+      bottom: 24px;
+      left: 20px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    main {
+      width: min(1580px, calc(100% - 44px));
+      margin: 0 auto;
+      padding: 34px 0 64px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      gap: 28px;
+      align-items: flex-end;
+      margin-bottom: 22px;
+    }
+    h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.25; letter-spacing: 0; }
+    header p, .section-head p, .note { margin: 0; color: var(--muted); line-height: 1.7; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; color: #475467; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .legend i { width: 9px; height: 9px; border-radius: 2px; }
+    section {
+      margin-top: 18px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .section-head { padding: 20px 22px 0; }
+    h2 { margin: 0 0 5px; font-size: 20px; letter-spacing: 0; }
+    .diagram {
+      margin-top: 12px;
+      padding: 12px 20px 24px;
+      overflow: auto;
+      border-top: 1px solid #edf0f5;
+    }
+    .mermaid { min-width: 1160px; }
+    #overall .mermaid { min-width: 1340px; }
+    .notes {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .note-card {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-top: 3px solid var(--blue);
+      border-radius: 7px;
+      background: #fff;
+    }
+    .note-card:nth-child(2) { border-top-color: var(--orange); }
+    .note-card:nth-child(3) { border-top-color: var(--green); }
+    .note-card strong { display: block; margin-bottom: 5px; font-size: 14px; }
+    .note-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+    .limits { margin: 0; padding: 14px 22px 20px 42px; color: #475467; line-height: 1.8; }
+    code { padding: 1px 5px; border-radius: 4px; color: #174ea6; background: #edf4ff; }
+    @media (max-width: 920px) {
+      .shell { display: block; }
+      nav { position: static; width: 100%; height: auto; padding: 16px 18px; border-right: 0; border-bottom: 1px solid var(--line); }
+      nav a, nav .meta { display: none; }
+      .brand { margin: 0; }
+      main { width: calc(100% - 24px); padding-top: 22px; }
+      header { align-items: flex-start; flex-direction: column; }
+      .notes { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <nav>
+      <div class="brand"><span class="mark">T</span><span>TabRec Agent V4</span></div>
+      <a href="#overall">1. 总体控制流</a>
+      <a href="#planner">2. 解析与 Planner</a>
+      <a href="#react">3. 置信度与 ReAct</a>
+      <a href="#review">4. 执行与输出审查</a>
+      <a href="#limits">5. 当前边界</a>
+      <div class="meta">当前实现快照<br>LangGraph + Qwen Plus + pandas</div>
+    </nav>
+    <main>
+      <header>
+        <div>
+          <h1>当前 V4 架构详细流程图</h1>
+          <p>稳定的确定性执行主干，配合按需触发的数据探索与输出修复。</p>
+        </div>
+        <div class="legend">
+          <span><i style="background:#2563eb"></i>主控制流</span>
+          <span><i style="background:#c65d18"></i>探索与修复</span>
+          <span><i style="background:#07865f"></i>确定性执行</span>
+          <span><i style="background:#7357c7"></i>模型调用</span>
+        </div>
+      </header>
+
+      <section id="overall">
+        <div class="section-head">
+          <h2>1. 总体控制流</h2>
+          <p>对应当前 <code>build_react_graph()</code> 的真实节点和条件边。</p>
+        </div>
+        <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["用户请求 InputPayload"] --> B["prepare_run：初始化状态与统计"]
+    B --> C["mark_retrieval_attempt"] --> D["retrieve_tables"]
+    D --> D1{"是否提供 oracle_workbook_paths"}
+    D1 -->|"Benchmark"| D2["直接加载指定 Workbook"]
+    D1 -->|"产品模式"| D3["MiMo RAG 检索候选表"]
+    D2 --> E{"有 retrieval_hits 吗"}
+    D3 --> E
+    E -->|"否"| Y["synthesize：未召回提示"]
+    E -->|"是"| F["route_intent：规则任务路由"]
+    F --> G["build_rag_context"] --> H["mark_react_step"] --> I["plan_react_action"]
+    I --> J{"下一动作"}
+    J -->|"稳定计划"| K["确定性执行工具"]
+    J -->|"信息不足"| L["inspect_table / search_cells"]
+    J -->|"修正计划"| M["replan"]
+    J -->|"仍有歧义"| N["ask_clarification"]
+    L --> O["ToolObservation"]
+    M --> O
+    O --> H
+    K --> P["ComputeResult + CellCitation"]
+    N --> P
+    P --> Q["verify"]
+    Q -->|"重试检索，最多 2 次"| C
+    Q -->|"重试执行或探索，最多 2 次"| H
+    Q -->|"完成或重试耗尽"| R["synthesize：确定性答案优先"]
+    Y --> S["mark_review_step"]
+    R --> S
+    S --> T["review_output：规则 + 可选 Qwen"]
+    T --> U{"输出合格吗"}
+    U -->|"是"| Z["END：答案 + 证据 + 图表 + 指标"]
+    U -->|"仅答案表达"| V["prepare_answer_repair"] --> R
+    U -->|"计划 / 证据 / 图表 / 探索"| W["prepare_output_repair"] --> H
+    U -->|"达到 2 次审查上限"| X["降置信度并附 warning"] --> Z
+
+    classDef main fill:#eaf2ff,stroke:#2563eb,color:#172033;
+    classDef explore fill:#fff1e8,stroke:#c65d18,color:#172033;
+    classDef execute fill:#eaf8f2,stroke:#07865f,color:#172033;
+    classDef model fill:#f2edff,stroke:#7357c7,color:#172033;
+    class A,B,C,D,D1,D2,D3,E,F,G,H,I,P,Q,S,T,U,Z main;
+    class J,L,M,N,O,V,W,X explore;
+    class K,R,Y execute;
+        </pre></div>
+      </section>
+
+      <section id="planner">
+        <div class="section-head">
+          <h2>2. Excel 解析、TableIR 与 Planner</h2>
+          <p>Planner 不读二进制 Excel；解析器先把 Sheet 变成包含完整列名和结构化行的 TableIR。</p>
+        </div>
+        <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["Workbook 路径 + Sheet + Chunk 元数据"] --> B["openpyxl 打开 Workbook"]
+    B --> C["读取 Sheet，展开合并单元格"]
+    C --> D{"横向矩阵表吗"}
+    D -->|"是"| E["识别实体行和描述行"] --> F["转置为一行一个实体"]
+    D -->|"否"| G["规则推断标题行、连续表头行、数据起始行"]
+    G --> H["展平多级表头，物化数据区域"]
+    H --> I["检查数据混入表头、重复表头、空白区域"]
+    I --> J{"存在解析质量问题吗"}
+    J -->|"否"| K["采用规则结果"]
+    J -->|"是"| L["缓存或小模型 Header Parser"]
+    L --> M["校验 Header Plan 的连续性和合法性"]
+    M --> N["按新计划重新物化"]
+    N --> O{"质量真的改善吗"}
+    O -->|"是"| P["采用并缓存模型计划"]
+    O -->|"否"| Q["回滚规则结果，丢弃缓存"]
+    F --> R["TableIR：完整 columns + rows + 来源 + 解析元数据"]
+    K --> R
+    P --> R
+    Q --> R
+    R --> S["Planner 候选上下文：最多 8 表、全部列名、前 24 列提示、每表 3 行预览"]
+    T["TableCard 检索摘要"] --> S
+    U["用户问题 + 路由提示 + 最近 5 条 Observation + Repair Feedback"] --> S
+    S --> V["Qwen Planner 输出 JSON QuerySpec"]
+    V --> W["Normalize：真实列名、目标表、union、过滤、Top-K、图表字段"]
+    W --> X["结构校验与置信度计算"]
+    X --> Y["进入 Executor 或局部 ReAct"]
+
+    classDef parse fill:#eaf2ff,stroke:#2563eb,color:#172033;
+    classDef fallback fill:#fff1e8,stroke:#c65d18,color:#172033;
+    classDef data fill:#eaf8f2,stroke:#07865f,color:#172033;
+    classDef model fill:#f2edff,stroke:#7357c7,color:#172033;
+    class A,B,C,D,E,F,G,H,I,J,K,M,N,O,Q parse;
+    class L,P,V model;
+    class R,S,T,U,W,X,Y data;
+        </pre></div>
+      </section>
+
+      <section id="react">
+        <div class="section-head">
+          <h2>3. Planner 置信度与局部 ReAct</h2>
+          <p>有效置信度取模型自评分和结构检查得分中更低的一个，关键错误会把结构得分压到 0.45 以下。</p>
+        </div>
+        <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["QuerySpec + planner_confidence"] --> B["通用检查：任务、目标表、数据、引用列、过滤条件"]
+    B --> C{"按 operation 检查"}
+    C -->|"lookup"| C1["answer_columns 存在"]
+    C -->|"calculate"| C2["聚合与数值列完整"]
+    C -->|"visualize"| C3["轴字段不同、纵轴数值化、标签完整"]
+    C -->|"compare"| C4["比较维度、指标和跨表字段一致"]
+    C -->|"analyze"| C5["分析类型与关系字段完整"]
+    C1 --> D["保真检查：Top-K、时间边界、分组要求"]
+    C2 --> D
+    C3 --> D
+    C4 --> D
+    C5 --> D
+    D --> E["structural = 通过数 / 检查总数"]
+    E --> F{"有关键错误吗"}
+    F -->|"是"| G["structural 上限 = 0.45"]
+    F -->|"否"| H["保留 structural"]
+    G --> I["effective = min(planner, structural)"]
+    H --> I
+    I --> J{"探索触发条件"}
+    J -->|"effective >= 0.6，且无失败和修复反馈"| K["直接确定性执行"]
+    J -->|"低置信度 / clarify / 执行失败 / 修复反馈"| L["Explorer 读取计划与 Observation"]
+    L --> M{"下一动作"}
+    M -->|"看结构"| N["inspect_table"]
+    M -->|"找实体"| O["search_cells"]
+    M -->|"修计划"| P["replan"]
+    M -->|"可执行"| K
+    M -->|"无法消歧"| Q["ask_clarification"]
+    N --> R["追加 ToolObservation"]
+    O --> R
+    P --> S["生成 candidate QuerySpec"]
+    S --> T{"候选可靠吗"}
+    T -->|"异常 / confidence < 0.6 / 无故 clarify"| U["保留 previous QuerySpec"]
+    T -->|"是"| V["采用 candidate QuerySpec"]
+    U --> R
+    V --> R
+    R --> W{"已有结果或达到 6 steps"}
+    W -->|"否"| L
+    W -->|"是"| X["verify"]
+    Q --> X
+    K --> X
+
+    classDef score fill:#eaf2ff,stroke:#2563eb,color:#172033;
+    classDef explore fill:#fff1e8,stroke:#c65d18,color:#172033;
+    classDef execute fill:#eaf8f2,stroke:#07865f,color:#172033;
+    class A,B,C,C1,C2,C3,C4,C5,D,E,F,G,H,I,J score;
+    class L,M,N,O,P,Q,R,S,T,U,V,W explore;
+    class K,X execute;
+        </pre></div>
+      </section>
+
+      <section id="review">
+        <div class="section-head">
+          <h2>4. 确定性执行、答案生成与输出审查</h2>
+          <p>模型负责规划、表达和语义审查；过滤、计算、排序、Top-K 和图表数据由程序执行。</p>
+        </div>
+        <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["可执行 QuerySpec"] --> B{"operation"}
+    B -->|"lookup"| C["过滤、日期匹配、排序、Top-K、答案字段投影"]
+    B -->|"多 Sheet lookup"| D["union 查询并追加来源 Workbook / Sheet / Row"]
+    B -->|"calculate"| E["确定性聚合、增长率、差值与比例"]
+    B -->|"visualize"| F["生成图表数据与 Chart Spec"]
+    B -->|"compare / summarize"| G["统一指标比较或证据摘要"]
+    B -->|"analyze"| H["profile_table 全表画像"]
+    H --> I{"分析类型"}
+    I -->|"relationship"| J["类型感知的关系分析"]
+    I -->|"summary / auto"| K["构造完整摘要证据"]
+    C --> L["ComputeResult + Observation + Citation"]
+    D --> L
+    E --> L
+    F --> L
+    G --> L
+    J --> L
+    K --> L
+    L --> M["verify：成功且存在引用"]
+    M -->|"失败"| N["回局部 ReAct 或重试"]
+    M -->|"通过或耗尽"| O["deterministic_answer"]
+    O --> P{"确定性多行数值合计吗"}
+    P -->|"是"| Q["禁止 LLM 改写数字"]
+    P -->|"否"| R["可选 Qwen Synthesizer"]
+    Q --> S["FinalAnswer"]
+    R --> S
+    S --> T["规则审查答案、答案字段、Top-K、证据列、图表轴与标签"]
+    T --> U{"规则通过吗"}
+    U -->|"否"| V["repair_target 分类"]
+    U -->|"是"| W["可选 Qwen Reviewer：证据支持与语义一致性"]
+    W -->|"通过"| Z["END"]
+    W -->|"失败"| V
+    V -->|"answer"| X["只重新合成答案"] --> T
+    V -->|"plan / evidence / chart / explore"| Y["保留探索观察，携带反馈回 Planner / ReAct"] --> A
+
+    classDef main fill:#eaf2ff,stroke:#2563eb,color:#172033;
+    classDef execute fill:#eaf8f2,stroke:#07865f,color:#172033;
+    classDef repair fill:#fff1e8,stroke:#c65d18,color:#172033;
+    classDef model fill:#f2edff,stroke:#7357c7,color:#172033;
+    class A,B,L,M,O,P,S,T,U,Z main;
+    class C,D,E,F,G,H,I,J,K,Q execute;
+    class N,V,X,Y repair;
+    class R,W model;
+        </pre></div>
+      </section>
+
+      <div class="notes">
+        <div class="note-card"><strong>不是全程 ReAct</strong><p>高置信度计划直接进入确定性工具。循环只处理不确定性、失败和输出修复。</p></div>
+        <div class="note-card"><strong>Benchmark 边界</strong><p>MiMoTable 通过 oracle Workbook 绕过 RAG，保证双后端比较只衡量表格处理能力。</p></div>
+        <div class="note-card"><strong>事实与表达分离</strong><p>程序负责数据事实，LLM 负责计划与表达；输出审查再检查两者是否一致。</p></div>
+      </div>
+
+      <section id="limits">
+        <div class="section-head"><h2>5. 当前实现边界</h2></div>
+        <ul class="limits">
+          <li>当前是单主 Agent，不是多个独立 Subagent。</li>
+          <li>Planner 看全部列名，但每张表只预览 3 行，类型提示只覆盖前 24 列。</li>
+          <li>多 Sheet 已支持 union 查询，尚未实现任意键上的跨 Sheet join。</li>
+          <li>Header Parser 按需调用小模型，质量未改善会回滚规则结果。</li>
+          <li><code>verify</code> 目前主要检查执行成功和引用存在，更细的事实检查依赖输出审查。</li>
+          <li>输出修复与数据探索仍共用 <code>react_step</code>，前期探索会占用后期修复预算。</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({
+      startOnLoad: true,
+      securityLevel: "loose",
+      theme: "base",
+      flowchart: { curve: "basis", htmlLabels: true, useMaxWidth: false },
+      themeVariables: {
+        fontFamily: "-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif",
+        fontSize: "14px",
+        lineColor: "#98a2b3",
+        primaryTextColor: "#172033",
+        clusterBkg: "#ffffff",
+        clusterBorder: "#d9e1ec"
+      }
+    });
+  </script>
+</body>
+</html>
