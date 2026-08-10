@@ -247,7 +247,7 @@ def revise_pro_task_plan(state: AgentState) -> dict[str, Any]:
                         [
                             *blocked.success_criteria,
                             report.next_step_suggestion
-                            or "Resolve the blocking observation with workbook tool output.",
+                            or "使用表格工具解决当前阻塞问题，并产出可验证结果。",
                         ]
                     )
                 ),
@@ -388,7 +388,10 @@ observable business outcome and may contain many tool calls in its local ReAct
 loop. Do not create separate milestones for locating a row, extracting a value,
 validating a value, formatting prose, or returning the answer. Do not prescribe
 tools or code. The final milestone should include any requested artifact and its
-validation rather than adding a separate "answer user" stage. Return JSON only:
+validation rather than adding a separate "answer user" stage. Write every
+user-visible natural-language field in concise Simplified Chinese, including
+reason, result_contract, description, and success_criteria. Keep step_id and
+action_type as machine-readable English identifiers. Return JSON only:
 {{"execution_mode":"direct|planned","reason":"...","result_contract":"...",
 "steps":[{{"step_id":"s1","description":"...",
 "action_type":"inspect|transform|analyze|deliver","depends_on":[],
@@ -406,6 +409,7 @@ Source reconnaissance: {json.dumps(reconnaissance, ensure_ascii=False, default=s
                 "content": (
                     "Choose direct execution unless coarse planning adds real value. "
                     "When needed, write only stable business milestones. "
+                    "All user-visible plan text must be concise Simplified Chinese. "
                     "Return strict JSON only."
                 ),
             },
@@ -427,7 +431,8 @@ def _request_plan_revision(
 The current milestone of a hierarchical Excel task plan is blocked. Revise only
 that milestone so its local ReAct loop can try a different strategy. Do not add a
 new milestone, rewrite completed milestones, change dependencies, prescribe tool
-calls, or change the user goal. Keep the same step_id. Return JSON only:
+calls, or change the user goal. Keep the same step_id. Write description and
+success_criteria in concise Simplified Chinese. Return JSON only:
 {{"revised_stage":{{"step_id":"same_id","description":"...",
 "action_type":"inspect|transform|analyze|deliver","depends_on":[],
 "success_criteria":["observable outcome"]}}}}
@@ -446,6 +451,7 @@ Recent tool observations: {json.dumps(
                 "role": "system",
                 "content": (
                     "Revise only the blocked milestone without growing the plan. "
+                    "Write all user-visible plan text in Simplified Chinese. "
                     "Return strict JSON only."
                 ),
             },
@@ -498,46 +504,31 @@ def _fallback_plan(goal: str, state: AgentState) -> IterativeTaskPlan:
     steps = [
         TaskPlanStep(
             step_id="inspect_source",
-            description=(
-                "Understand the selected workbook structure and locate the fields "
-                "and rows required by the user goal."
-            ),
+            description="理解候选工作簿结构，定位完成用户目标所需的字段和数据范围。",
             action_type="inspect",
-            success_criteria=[
-                "Relevant source fields and row scope are verified from workbook tools."
-            ],
+            success_criteria=["已通过表格工具确认相关字段和数据范围。"],
         ),
         TaskPlanStep(
             step_id="solve_task",
-            description=(
-                "Compute or derive the requested result from the verified source "
-                "while preserving row-level evidence."
-            ),
+            description="基于已确认的数据完成计算或推导，并保留原始行级证据。",
             action_type="analyze",
             depends_on=["inspect_source"],
-            success_criteria=["The requested result is produced and traceable to source rows."],
+            success_criteria=["已得到用户所需结果，且结果可追溯到原始数据行。"],
         ),
     ]
     if needs_chart:
         steps.append(
             TaskPlanStep(
                 step_id="deliver_chart",
-                description=(
-                    "Create the requested chart from the verified final result and "
-                    "check its labels and values."
-                ),
+                description="基于最终结果生成用户要求的图表，并核对标签与数值。",
                 action_type="deliver",
                 depends_on=["solve_task"],
-                success_criteria=[
-                    "A renderable chart artifact exists with correct axes and title."
-                ],
+                success_criteria=["已生成可展示且坐标轴、标题和数值正确的图表。"],
             )
         )
     return IterativeTaskPlan(
         goal=goal,
-        result_contract=(
-            "Answer the user goal with traceable source evidence and requested artifacts."
-        ),
+        result_contract="回答用户问题，提供可追溯的原始证据及所需产物。",
         steps=steps,
     )
 
@@ -562,6 +553,7 @@ goal or redo completed stages. End with JSON only:
 "artifacts":[{{"kind":"result|chart|evidence","description":"..."}}],
 "next_step_suggestion":"only when blocked"}}
 Mark completed only when every success criterion is supported by tool output.
+Write all natural-language values in the JSON report in concise Simplified Chinese.
 """.strip()
 
 

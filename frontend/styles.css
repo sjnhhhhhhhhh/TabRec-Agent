@@ -827,7 +827,7 @@ button {
 }
 
 .plan-panel {
-  margin: 0 0 14px;
+  margin: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.82);
@@ -973,7 +973,7 @@ button {
   }
 }
 
-.artifact-stack {
+.inspector-scroll {
   display: flex;
   overflow-y: auto;
   min-height: 0;
@@ -983,15 +983,23 @@ button {
   padding-right: 2px;
 }
 
+.artifact-stack {
+  display: flex;
+  flex: 0 0 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .message-stream::-webkit-scrollbar,
-.artifact-stack::-webkit-scrollbar,
+.inspector-scroll::-webkit-scrollbar,
 .table-preview::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 
 .message-stream::-webkit-scrollbar-thumb,
-.artifact-stack::-webkit-scrollbar-thumb,
+.inspector-scroll::-webkit-scrollbar-thumb,
 .table-preview::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: 999px;
@@ -1000,7 +1008,7 @@ button {
 }
 
 .message-stream::-webkit-scrollbar-track,
-.artifact-stack::-webkit-scrollbar-track,
+.inspector-scroll::-webkit-scrollbar-track,
 .table-preview::-webkit-scrollbar-track {
   background: transparent;
 }
