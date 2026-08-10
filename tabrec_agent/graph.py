@@ -13,6 +13,7 @@ from .nodes import (
     mark_direct_compute_attempt,
     mark_react_attempt,
     mark_react_step,
+    mark_pro_stage_run,
     mark_review_step,
     mark_retrieval_attempt,
     plan_react_action,
@@ -31,6 +32,7 @@ from .nodes import (
     review_output,
     route_after_source_selection,
     route_after_pro_planning,
+    route_after_pro_stage_budget,
     route_after_pro_plan_progress,
     route_after_pro_plan_revision,
     run_langchain_react,
@@ -172,6 +174,9 @@ def route_after_langchain_verification(state: AgentState) -> str:
     if config.pro_hierarchical_plan_enabled:
         if state.get("pro_execution_mode") == "direct":
             return "retry_direct" if state.get("react_step", 0) <= config.max_retries else "review"
+        plan = state.get("task_plan")
+        if plan is None or plan.status == "blocked":
+            return "review"
         repairs = state.get("retry_count", {}).get("pro_output_repair", 0)
         return "retry_plan" if repairs < config.max_retries else "review"
     if state.get("react_step", 0) <= config.max_retries:
@@ -185,6 +190,11 @@ def route_after_langchain_review(state: AgentState) -> str:
         return "finish"
     config = state.get("config") or MainAgentConfig()
     if state.get("review_step", 0) >= config.output_review_max_steps:
+        return "finish"
+    plan = state.get("task_plan")
+    if state.get("pro_execution_mode") != "direct" and (
+        plan is None or plan.status == "blocked"
+    ):
         return "finish"
     return (
         "retry_direct"
@@ -288,6 +298,7 @@ def build_langchain_react_graph(checkpointer=None):
     graph.add_node("run_langchain_react", run_langchain_react)
     graph.add_node("mark_react_step", mark_react_step)
     graph.add_node("create_pro_task_plan", create_pro_task_plan)
+    graph.add_node("mark_pro_stage_run", mark_pro_stage_run)
     graph.add_node("run_pro_plan_stage", run_pro_plan_stage)
     graph.add_node("advance_pro_task_plan", advance_pro_task_plan)
     graph.add_node("revise_pro_task_plan", revise_pro_task_plan)
@@ -330,18 +341,22 @@ def build_langchain_react_graph(checkpointer=None):
         route_after_pro_planning,
         {
             "direct": "mark_direct_react_step",
-            "planned": "mark_react_step",
+            "planned": "mark_pro_stage_run",
         },
     )
     graph.add_edge("mark_direct_react_step", "run_langchain_react")
     graph.add_edge("run_langchain_react", "verify_langchain_react")
-    graph.add_edge("mark_react_step", "run_pro_plan_stage")
+    graph.add_conditional_edges(
+        "mark_pro_stage_run",
+        route_after_pro_stage_budget,
+        {"run": "run_pro_plan_stage", "verify": "verify_langchain_react"},
+    )
     graph.add_edge("run_pro_plan_stage", "advance_pro_task_plan")
     graph.add_conditional_edges(
         "advance_pro_task_plan",
         route_after_pro_plan_progress,
         {
-            "continue": "mark_react_step",
+            "continue": "mark_pro_stage_run",
             "revise": "revise_pro_task_plan",
             "verify": "verify_langchain_react",
         },
@@ -350,7 +365,7 @@ def build_langchain_react_graph(checkpointer=None):
         "revise_pro_task_plan",
         route_after_pro_plan_revision,
         {
-            "continue": "mark_react_step",
+            "continue": "mark_pro_stage_run",
             "verify": "verify_langchain_react",
         },
     )
@@ -367,7 +382,7 @@ def build_langchain_react_graph(checkpointer=None):
             "retry_direct": "prepare_langchain_retry",
         },
     )
-    graph.add_edge("prepare_pro_plan_retry", "mark_react_step")
+    graph.add_edge("prepare_pro_plan_retry", "mark_pro_stage_run")
     graph.add_edge("prepare_langchain_retry", "mark_direct_react_step")
     graph.add_edge("answer_agent", "mark_review_step")
     graph.add_edge("mark_review_step", "review_output")

@@ -57,6 +57,7 @@ class AgentState(TypedDict, total=False):
     pro_execution_mode: Literal["direct", "planned"]
     pro_stage_report: PlanStageReport
     pro_plan_revision_count: int
+    pro_stage_runs: int
     compute_result: ComputeResult
     verification: VerificationResult
     artifact_review: ArtifactReview

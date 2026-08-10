@@ -464,6 +464,10 @@ def _node_progress_event(
             detail = "任务无需外围拆分，直接进入 ReAct 执行"
         else:
             detail = f"已生成 {step_count} 个业务里程碑，准备执行第一阶段"
+    elif node_name == "mark_pro_stage_run":
+        stage_run = update.get("pro_stage_runs") or state.get("pro_stage_runs") or 0
+        index = 2
+        detail = f"准备执行第 {stage_run} 个计划阶段的内部 ReAct"
     elif node_name == "run_pro_plan_stage":
         plan = update.get("task_plan") or state.get("task_plan")
         active = next(
@@ -574,7 +578,7 @@ def _node_progress_event(
         detail = "正在携带校验反馈继续 ReAct，而不是重做知识库召回"
     elif node_name == "prepare_pro_plan_retry":
         index = 2
-        detail = "输出审查未通过，已在原计划末尾追加局部修复阶段"
+        detail = "输出审查未通过，已重开受阻阶段并保留既有计划结构"
     else:
         return None
 

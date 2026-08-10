@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from langchain.messages import HumanMessage
 
 from tabrec_agent.nodes import hierarchical_react
+from tabrec_agent.graph import (
+    route_after_langchain_review,
+    route_after_langchain_verification,
+)
 from tabrec_agent.nodes.hierarchical_react import (
     advance_pro_task_plan,
     create_pro_task_plan,
+    mark_pro_stage_run,
     prepare_pro_plan_retry,
     revise_pro_task_plan,
     route_after_pro_planning,
+    route_after_pro_stage_budget,
     route_after_pro_plan_progress,
     route_after_pro_plan_revision,
     run_pro_plan_stage,
@@ -25,6 +32,7 @@ from tabrec_agent.schemas import (
     TaskPlanStep,
     TaskRoute,
     ToolObservation,
+    VerificationResult,
 )
 
 
@@ -268,34 +276,78 @@ def test_exhausted_revision_budget_routes_to_verification_instead_of_looping():
     assert route_after_pro_plan_revision({**state, **update}) == "verify"
 
 
-def test_total_stage_budget_blocks_plan_before_graph_recursion_limit():
+def test_pro_stage_budget_blocks_before_starting_another_inner_react():
+    config = MainAgentConfig(pro_max_stage_runs=2)
+    state = _state(config=config, task_plan=_plan(), pro_stage_runs=2)
+
+    update = mark_pro_stage_run(state)
+
+    assert update["task_plan"].status == "blocked"
+    assert update["compute_result"].success is False
+    assert route_after_pro_stage_budget({**state, **update}) == "verify"
+
+
+def test_completed_final_stage_uses_answer_instead_of_progress_summary():
     plan = _plan().model_copy(
         update={
             "steps": [
-                _plan().steps[0].model_copy(update={"status": "in_progress"}),
-                _plan().steps[1],
+                _plan().steps[0].model_copy(update={"status": "completed"}),
+                _plan().steps[1].model_copy(update={"status": "in_progress"}),
             ]
         }
     )
     report = PlanStageReport(
-        step_id="inspect",
-        status="blocked",
-        summary="no progress",
-    )
-    config = MainAgentConfig(react_total_max_steps=2)
-
-    update = advance_pro_task_plan(
-        _state(
-            config=config,
-            task_plan=plan,
-            pro_stage_report=report,
-            react_total_steps=2,
-        )
+        step_id="deliver",
+        status="completed",
+        summary="已完成比较和图表校验",
+        answer="上海投资为 120，北京投资为 90，上海高 30。",
     )
 
-    assert update["task_plan"].status == "blocked"
-    assert update["compute_result"].success is False
-    assert route_after_pro_plan_progress({**_state(), **update}) == "verify"
+    update = advance_pro_task_plan(_state(task_plan=plan, pro_stage_report=report))
+
+    assert update["compute_result"].value == report.answer
+    assert update["final_answer"].answer == report.answer
+
+
+def test_cyclic_plan_is_rejected_before_execution():
+    raw = {
+        "execution_mode": "planned",
+        "steps": [
+            {"step_id": "s1", "description": "第一步", "depends_on": ["s2"]},
+            {"step_id": "s2", "description": "第二步", "depends_on": ["s1"]},
+        ],
+    }
+
+    with pytest.raises(ValueError, match="cyclic"):
+        hierarchical_react._validate_planning_decision(raw, "目标", 4)
+
+
+def test_final_stage_report_requires_answer_draft():
+    raw = '{"step_id":"deliver","status":"completed","summary":"已完成"}'
+
+    with pytest.raises(ValueError, match="answer draft"):
+        hierarchical_react._parse_stage_report(raw, "deliver", final_stage=True)
+
+
+def test_terminal_blocked_plan_does_not_enter_output_retry():
+    plan = _plan().model_copy(update={"status": "blocked"})
+    state = _state(
+        task_plan=plan,
+        pro_execution_mode="planned",
+        verification=VerificationResult(
+            passed=False,
+            reason="阶段预算耗尽",
+            retry_target="react_loop",
+        ),
+        artifact_review=ArtifactReview(
+            passed=False,
+            reason="无可交付答案",
+            repair_target="chart",
+        ),
+    )
+
+    assert route_after_langchain_verification(state) == "review"
+    assert route_after_langchain_review(state) == "finish"
 
 
 def test_review_failure_reopens_final_stage_without_growing_plan():
@@ -321,3 +373,28 @@ def test_review_failure_reopens_final_stage_without_growing_plan():
     assert all(step.status == "completed" for step in update["task_plan"].steps[:-1])
     assert update["task_plan"].steps[-1].status == "pending"
     assert "图表横轴标签错误" in update["task_plan"].steps[-1].success_criteria
+
+
+def test_retry_reopens_blocked_middle_stage_and_keeps_dependencies_runnable():
+    base = _plan()
+    final = TaskPlanStep(
+        step_id="final",
+        description="交付答案",
+        depends_on=["deliver"],
+    )
+    plan = base.model_copy(
+        update={
+            "steps": [
+                base.steps[0].model_copy(update={"status": "completed"}),
+                base.steps[1].model_copy(update={"status": "blocked"}),
+                final,
+            ],
+            "status": "blocked",
+        }
+    )
+
+    update = prepare_pro_plan_retry(_state(task_plan=plan))
+
+    assert update["task_plan"].steps[1].status == "pending"
+    assert update["task_plan"].steps[2].status == "pending"
+    assert hierarchical_react._next_runnable_step(update["task_plan"]).step_id == "deliver"

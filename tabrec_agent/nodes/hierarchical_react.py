@@ -62,6 +62,7 @@ def create_pro_task_plan(state: AgentState) -> dict[str, Any]:
         "task_plan": plan,
         "pro_execution_mode": execution_mode,
         "pro_plan_revision_count": 0,
+        "pro_stage_runs": 0,
         "pro_stage_report": None,
         "route_history": [
             *state.get("route_history", []),
@@ -116,7 +117,7 @@ def run_pro_plan_stage(state: AgentState) -> dict[str, Any]:
     _record_run_usage(run, state)
     observations = [_observation(item) for item in run.tool_results]
     try:
-        report = _parse_stage_report(run.answer, step.step_id)
+        report = _parse_stage_report(run.answer, step.step_id, final_stage=final_stage)
     except Exception as error:  # noqa: BLE001
         report = PlanStageReport(
             step_id=step.step_id,
@@ -174,14 +175,6 @@ def advance_pro_task_plan(state: AgentState) -> dict[str, Any]:
             "status": "completed" if completed else "active",
         }
     )
-    if not completed and state.get("react_total_steps", 0) >= state[
-        "config"
-    ].react_total_max_steps:
-        return _terminal_failure(
-            state,
-            "Pro plan exhausted its total stage execution budget.",
-            plan=plan,
-        )
     updates: dict[str, Any] = {
         "task_plan": plan,
         "route_history": [
@@ -202,7 +195,7 @@ def advance_pro_task_plan(state: AgentState) -> dict[str, Any]:
             for index, step in enumerate(plan.steps, start=1)
         ]
         result = ComputeResult(
-            value=report.summary or "All planned stages completed.",
+            value=report.answer,
             intermediate_steps=[step.description for step in plan.steps],
             cited_cells=citations,
             success=True,
@@ -295,19 +288,25 @@ def prepare_pro_plan_retry(state: AgentState) -> dict[str, Any]:
     retry_count = dict(state.get("retry_count", {}))
     retry_count["pro_output_repair"] = retry_count.get("pro_output_repair", 0) + 1
     suffix = plan.iteration + 1
-    final_step = plan.steps[-1]
-    reopened = final_step.model_copy(
-        update={
-            "status": "pending",
-            "observation": "",
-            "success_criteria": list(
-                dict.fromkeys([*final_step.success_criteria, feedback])
-            ),
-        }
-    )
+    reopened_steps = []
+    for index, step in enumerate(plan.steps):
+        updates: dict[str, Any] = {}
+        if step.status == "blocked":
+            updates.update({"status": "pending", "observation": ""})
+        if index == len(plan.steps) - 1:
+            updates.update(
+                {
+                    "status": "pending",
+                    "observation": "",
+                    "success_criteria": list(
+                        dict.fromkeys([*step.success_criteria, feedback])
+                    ),
+                }
+            )
+        reopened_steps.append(step.model_copy(update=updates) if updates else step)
     plan = plan.model_copy(
         update={
-            "steps": [*plan.steps[:-1], reopened],
+            "steps": reopened_steps,
             "status": "active",
             "iteration": suffix,
         }
@@ -327,6 +326,30 @@ def prepare_pro_plan_retry(state: AgentState) -> dict[str, Any]:
 
 def route_after_pro_planning(state: AgentState) -> str:
     return "direct" if state.get("pro_execution_mode") == "direct" else "planned"
+
+
+def mark_pro_stage_run(state: AgentState) -> dict[str, Any]:
+    """Reserve one complete inner ReAct run before paying for its execution."""
+
+    stage_runs = state.get("pro_stage_runs", 0)
+    if stage_runs >= state["config"].pro_max_stage_runs:
+        return _terminal_failure(
+            state,
+            "Pro plan exhausted its stage execution budget before the next run.",
+        )
+    stage_runs += 1
+    return {
+        "pro_stage_runs": stage_runs,
+        "route_history": [
+            *state.get("route_history", []),
+            f"pro_stage_run_{stage_runs}",
+        ],
+    }
+
+
+def route_after_pro_stage_budget(state: AgentState) -> str:
+    plan = state.get("task_plan")
+    return "verify" if not plan or plan.status == "blocked" else "run"
 
 
 def route_after_pro_plan_progress(state: AgentState) -> str:
@@ -486,6 +509,7 @@ def _validate_planning_decision(
     for step in steps:
         if any(dependency not in ids for dependency in step.depends_on):
             raise ValueError(f"Unknown dependency in stage {step.step_id}")
+    _validate_acyclic_dependencies(steps)
     return (
         "planned",
         IterativeTaskPlan(
@@ -551,16 +575,46 @@ goal or redo completed stages. End with JSON only:
 {{"step_id":"{step.step_id}","status":"completed|blocked","summary":"what was achieved",
 "verified_facts":["tool-grounded fact"],
 "artifacts":[{{"kind":"result|chart|evidence","description":"..."}}],
-"next_step_suggestion":"only when blocked"}}
+"next_step_suggestion":"only when blocked","answer":"final user-facing draft"}}
 Mark completed only when every success criterion is supported by tool output.
+When Is final stage is true and status is completed, answer is mandatory and
+must directly answer the overall user goal with all material values and units.
+For non-final stages, leave answer empty.
 Write all natural-language values in the JSON report in concise Simplified Chinese.
 """.strip()
 
 
-def _parse_stage_report(text: str, expected_step_id: str) -> PlanStageReport:
+def _parse_stage_report(
+    text: str,
+    expected_step_id: str,
+    *,
+    final_stage: bool = False,
+) -> PlanStageReport:
     raw = _extract_json(text)
     raw["step_id"] = expected_step_id
-    return PlanStageReport.model_validate(raw)
+    report = PlanStageReport.model_validate(raw)
+    if final_stage and report.status == "completed" and not report.answer.strip():
+        raise ValueError("The final Pro stage did not return its required answer draft")
+    return report
+
+
+def _validate_acyclic_dependencies(steps: list[TaskPlanStep]) -> None:
+    """Reject cyclic plans before they enter the execution graph."""
+
+    dependencies = {step.step_id: set(step.depends_on) for step in steps}
+    ready = [step.step_id for step in steps if not dependencies[step.step_id]]
+    visited = 0
+    while ready:
+        completed = ready.pop()
+        visited += 1
+        for step_id, pending in dependencies.items():
+            if completed in pending:
+                pending.remove(completed)
+                if not pending:
+                    ready.append(step_id)
+    if visited != len(steps):
+        cyclic = sorted(step_id for step_id, pending in dependencies.items() if pending)
+        raise ValueError(f"Planner returned cyclic stage dependencies: {cyclic}")
 
 
 def _next_runnable_step(plan: IterativeTaskPlan) -> TaskPlanStep | None:
@@ -616,6 +670,15 @@ def _stage_failure(
     plan: IterativeTaskPlan | None = None,
 ) -> dict[str, Any]:
     current = _next_runnable_step(plan) if plan else None
+    if current is None and plan:
+        current = next(
+            (
+                step
+                for step in plan.steps
+                if step.status in {"in_progress", "blocked"}
+            ),
+            None,
+        )
     report = PlanStageReport(
         step_id=current.step_id if current else "unknown",
         status="blocked",
