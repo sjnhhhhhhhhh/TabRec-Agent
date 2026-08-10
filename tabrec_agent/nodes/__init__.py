@@ -4,6 +4,18 @@ from .langchain_react import (
     run_langchain_react,
     verify_langchain_react,
 )
+from .hierarchical_react import (
+    advance_pro_task_plan,
+    create_pro_task_plan,
+    mark_pro_stage_run,
+    prepare_pro_plan_retry,
+    revise_pro_task_plan,
+    route_after_pro_planning,
+    route_after_pro_stage_budget,
+    route_after_pro_plan_progress,
+    route_after_pro_plan_revision,
+    run_pro_plan_stage,
+)
 from .build_rag_context import build_rag_context
 from .call_compute_agent import call_compute_agent
 from .direct_compute import direct_compute
@@ -36,6 +48,16 @@ __all__ = [
     "prepare_langchain_retry",
     "run_langchain_react",
     "verify_langchain_react",
+    "advance_pro_task_plan",
+    "create_pro_task_plan",
+    "mark_pro_stage_run",
+    "prepare_pro_plan_retry",
+    "revise_pro_task_plan",
+    "route_after_pro_planning",
+    "route_after_pro_stage_budget",
+    "route_after_pro_plan_progress",
+    "route_after_pro_plan_revision",
+    "run_pro_plan_stage",
     "build_rag_context",
     "call_compute_agent",
     "direct_compute",

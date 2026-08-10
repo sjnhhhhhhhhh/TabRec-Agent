@@ -1,5 +1,10 @@
 from tabrec_agent.main_agent import MainAgent
+from tabrec_agent.graph import build_langchain_react_graph
 from tabrec_agent.schemas import InputPayload
+
+
+def test_pro_langchain_graph_compiles():
+    assert build_langchain_react_graph() is not None
 
 
 def test_mock_graph_runs_end_to_end():

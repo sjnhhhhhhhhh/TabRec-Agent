@@ -2,9 +2,11 @@ from backend import _execute_agent, _node_progress_event
 from tabrec_agent.main_agent import MainAgent
 from tabrec_agent.schemas import (
     InputPayload,
+    IterativeTaskPlan,
     ReActAction,
     RetrievalHit,
     TableIR,
+    TaskPlanStep,
 )
 
 
@@ -90,3 +92,33 @@ def test_agent_execution_reports_phase_timings():
     }
     assert performance["nodes"]
     assert performance["llm"]["call_count"] == 0
+
+
+def test_pro_plan_progress_event_carries_live_step_status():
+    plan = IterativeTaskPlan(
+        goal="比较投资并画图",
+        steps=[
+            TaskPlanStep(
+                step_id="inspect",
+                description="确认字段",
+                status="completed",
+            ),
+            TaskPlanStep(
+                step_id="chart",
+                description="生成图表",
+                status="in_progress",
+            ),
+        ],
+    )
+
+    event = _node_progress_event(
+        "run_pro_plan_stage",
+        {"task_plan": plan},
+        {},
+        elapsed_ms=4200,
+    )
+
+    assert event["node"] == "run_pro_plan_stage"
+    assert event["index"] == 2
+    assert event["task_plan"]["steps"][1]["status"] == "in_progress"
+    assert "生成图表" in event["detail"]

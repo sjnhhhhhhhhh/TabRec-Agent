@@ -3,7 +3,9 @@ from langgraph.graph import END, START, StateGraph
 from .charting import chart_data_is_renderable
 from .nodes import (
     answer_agent,
+    advance_pro_task_plan,
     build_rag_context,
+    create_pro_task_plan,
     call_compute_agent,
     direct_compute,
     execute_react_action,
@@ -11,22 +13,30 @@ from .nodes import (
     mark_direct_compute_attempt,
     mark_react_attempt,
     mark_react_step,
+    mark_pro_stage_run,
     mark_review_step,
     mark_retrieval_attempt,
     plan_react_action,
     prepare_answer_repair,
+    prepare_pro_plan_retry,
     prepare_langchain_retry,
     prepare_output_repair,
     prepare_run,
     profile_source_candidates,
     resolve_retrieval_ambiguity,
     resolve_source_selection,
+    revise_pro_task_plan,
     resolve_follow_up,
     retrieve_tables,
     route_intent,
     review_output,
     route_after_source_selection,
+    route_after_pro_planning,
+    route_after_pro_stage_budget,
+    route_after_pro_plan_progress,
+    route_after_pro_plan_revision,
     run_langchain_react,
+    run_pro_plan_stage,
     select_source_with_react,
     synthesize,
     verify,
@@ -161,6 +171,14 @@ def route_after_langchain_verification(state: AgentState) -> str:
     if verification is None or verification.passed:
         return "review"
     config = state.get("config") or MainAgentConfig()
+    if config.pro_hierarchical_plan_enabled:
+        if state.get("pro_execution_mode") == "direct":
+            return "retry_direct" if state.get("react_step", 0) <= config.max_retries else "review"
+        plan = state.get("task_plan")
+        if plan is None or plan.status == "blocked":
+            return "review"
+        repairs = state.get("retry_count", {}).get("pro_output_repair", 0)
+        return "retry_plan" if repairs < config.max_retries else "review"
     if state.get("react_step", 0) <= config.max_retries:
         return "retry"
     return "review"
@@ -173,7 +191,16 @@ def route_after_langchain_review(state: AgentState) -> str:
     config = state.get("config") or MainAgentConfig()
     if state.get("review_step", 0) >= config.output_review_max_steps:
         return "finish"
-    return "retry"
+    plan = state.get("task_plan")
+    if state.get("pro_execution_mode") != "direct" and (
+        plan is None or plan.status == "blocked"
+    ):
+        return "finish"
+    return (
+        "retry_direct"
+        if state.get("pro_execution_mode") == "direct"
+        else "retry_plan"
+    )
 
 
 def build_react_graph(checkpointer=None):
@@ -254,7 +281,7 @@ def build_react_graph(checkpointer=None):
 
 
 def build_langchain_react_graph(checkpointer=None):
-    """Keep the product harness while delegating table work to stock ReAct."""
+    """Run a persistent outer plan whose stages are solved by local stock ReAct."""
 
     graph = StateGraph(AgentState)
     graph.add_node("prepare_run", prepare_run)
@@ -267,9 +294,16 @@ def build_langchain_react_graph(checkpointer=None):
     graph.add_node("profile_source_candidates", profile_source_candidates)
     graph.add_node("select_source_with_react", select_source_with_react)
     graph.add_node("resolve_source_selection", resolve_source_selection)
+    graph.add_node("mark_direct_react_step", mark_react_step)
+    graph.add_node("run_langchain_react", run_langchain_react)
     graph.add_node("mark_react_step", mark_react_step)
-    graph.add_node("langchain_react", run_langchain_react)
+    graph.add_node("create_pro_task_plan", create_pro_task_plan)
+    graph.add_node("mark_pro_stage_run", mark_pro_stage_run)
+    graph.add_node("run_pro_plan_stage", run_pro_plan_stage)
+    graph.add_node("advance_pro_task_plan", advance_pro_task_plan)
+    graph.add_node("revise_pro_task_plan", revise_pro_task_plan)
     graph.add_node("verify_langchain_react", verify_langchain_react)
+    graph.add_node("prepare_pro_plan_retry", prepare_pro_plan_retry)
     graph.add_node("prepare_langchain_retry", prepare_langchain_retry)
     graph.add_node("mark_review_step", mark_review_step)
     graph.add_node("review_output", review_output)
@@ -297,13 +331,44 @@ def build_langchain_react_graph(checkpointer=None):
         "select_source_with_react",
         route_after_source_selection,
         {
-            "selected": "mark_react_step",
+            "selected": "create_pro_task_plan",
             "ask_user": "resolve_source_selection",
         },
     )
-    graph.add_edge("resolve_source_selection", "mark_react_step")
-    graph.add_edge("mark_react_step", "langchain_react")
-    graph.add_edge("langchain_react", "verify_langchain_react")
+    graph.add_edge("resolve_source_selection", "create_pro_task_plan")
+    graph.add_conditional_edges(
+        "create_pro_task_plan",
+        route_after_pro_planning,
+        {
+            "direct": "mark_direct_react_step",
+            "planned": "mark_pro_stage_run",
+        },
+    )
+    graph.add_edge("mark_direct_react_step", "run_langchain_react")
+    graph.add_edge("run_langchain_react", "verify_langchain_react")
+    graph.add_conditional_edges(
+        "mark_pro_stage_run",
+        route_after_pro_stage_budget,
+        {"run": "run_pro_plan_stage", "verify": "verify_langchain_react"},
+    )
+    graph.add_edge("run_pro_plan_stage", "advance_pro_task_plan")
+    graph.add_conditional_edges(
+        "advance_pro_task_plan",
+        route_after_pro_plan_progress,
+        {
+            "continue": "mark_pro_stage_run",
+            "revise": "revise_pro_task_plan",
+            "verify": "verify_langchain_react",
+        },
+    )
+    graph.add_conditional_edges(
+        "revise_pro_task_plan",
+        route_after_pro_plan_revision,
+        {
+            "continue": "mark_pro_stage_run",
+            "verify": "verify_langchain_react",
+        },
+    )
     graph.add_conditional_edges(
         "verify_langchain_react",
         route_after_langchain_verification,
@@ -313,10 +378,12 @@ def build_langchain_react_graph(checkpointer=None):
             # and only then is it reviewed. Skipping this was letting tool names
             # reach the user.
             "review": "answer_agent",
-            "retry": "prepare_langchain_retry",
+            "retry_plan": "prepare_pro_plan_retry",
+            "retry_direct": "prepare_langchain_retry",
         },
     )
-    graph.add_edge("prepare_langchain_retry", "mark_react_step")
+    graph.add_edge("prepare_pro_plan_retry", "mark_pro_stage_run")
+    graph.add_edge("prepare_langchain_retry", "mark_direct_react_step")
     graph.add_edge("answer_agent", "mark_review_step")
     graph.add_edge("mark_review_step", "review_output")
     graph.add_conditional_edges(
@@ -324,7 +391,8 @@ def build_langchain_react_graph(checkpointer=None):
         route_after_langchain_review,
         {
             "finish": END,
-            "retry": "prepare_langchain_retry",
+            "retry_plan": "prepare_pro_plan_retry",
+            "retry_direct": "prepare_langchain_retry",
         },
     )
     # Only reachable from the no-hits branch, which has no answer to rewrite.

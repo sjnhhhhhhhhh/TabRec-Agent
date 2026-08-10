@@ -71,7 +71,8 @@ class MainAgentConfig(BaseModel):
     max_retries: int = 2
     react_max_steps: int = 8
     # Steps inside one attempt restart on every retry, so a run-wide ceiling keeps
-    # the total number of graph nodes under graph_recursion_limit.
+    # the legacy/direct ReAct graph under graph_recursion_limit. Planned Pro runs
+    # have a separate budget because one stage contains a complete inner ReAct run.
     react_total_max_steps: int = Field(default=12, ge=1, le=200)
     output_review_max_steps: int = 2
     compute_max_steps: int = 6
@@ -113,6 +114,11 @@ class MainAgentConfig(BaseModel):
     tool_evidence_max_rows: int = Field(default=30, ge=1, le=200)
     react_history_max_chars: int = Field(default=60000, ge=2000, le=400000)
     react_history_tool_content_limit: int = Field(default=4000, ge=500, le=20000)
+    pro_hierarchical_plan_enabled: bool = True
+    pro_plan_model: str = "qwen-plus"
+    pro_plan_max_stages: int = Field(default=6, ge=1, le=12)
+    pro_plan_max_revisions: int = Field(default=3, ge=0, le=8)
+    pro_max_stage_runs: int = Field(default=6, ge=1, le=24)
 
 
 class WorkbookMeta(BaseModel):
@@ -407,6 +413,16 @@ class IterativeTaskPlan(BaseModel):
     steps: list[TaskPlanStep] = Field(default_factory=list)
     iteration: int = Field(default=0, ge=0)
     status: Literal["active", "completed", "blocked"] = "active"
+
+
+class PlanStageReport(BaseModel):
+    step_id: str
+    status: Literal["completed", "blocked"]
+    summary: str = ""
+    verified_facts: list[str] = Field(default_factory=list)
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    next_step_suggestion: str = ""
+    answer: str = ""
 
 
 class ComputeAgentRequest(BaseModel):
