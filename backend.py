@@ -456,6 +456,39 @@ def _node_progress_event(
     elif node_name == "resolve_source_selection":
         index = 1
         detail = "已按你的选择锁定唯一数据源，准备执行分析"
+    elif node_name == "create_pro_task_plan":
+        plan = update.get("task_plan") or state.get("task_plan")
+        step_count = len(getattr(plan, "steps", []) or [])
+        index = 1
+        detail = f"已生成 {step_count} 个可验收阶段，准备执行第一阶段"
+    elif node_name == "run_pro_plan_stage":
+        plan = update.get("task_plan") or state.get("task_plan")
+        active = next(
+            (
+                step
+                for step in (getattr(plan, "steps", []) or [])
+                if getattr(step, "status", "") == "in_progress"
+            ),
+            None,
+        )
+        index = 2
+        detail = (
+            f"阶段执行中：{_compact_progress_text(getattr(active, 'description', ''))}"
+            if active
+            else "阶段内部 ReAct 正在执行"
+        )
+    elif node_name == "advance_pro_task_plan":
+        plan = update.get("task_plan") or state.get("task_plan")
+        completed = sum(
+            getattr(step, "status", "") == "completed"
+            for step in (getattr(plan, "steps", []) or [])
+        )
+        total = len(getattr(plan, "steps", []) or [])
+        index = 3 if getattr(plan, "status", "") == "completed" else 2
+        detail = f"计划进度 {completed}/{total}，正在确认下一阶段"
+    elif node_name == "revise_pro_task_plan":
+        index = 1
+        detail = "当前阶段受阻，已保留完成结果并插入局部修复阶段"
     elif node_name == "mark_react_step":
         step = update.get("react_step") or state.get("react_step") or 1
         if state.get("query_spec"):
@@ -536,16 +569,23 @@ def _node_progress_event(
     elif node_name == "prepare_langchain_retry":
         index = 2
         detail = "正在携带校验反馈继续 ReAct，而不是重做知识库召回"
+    elif node_name == "prepare_pro_plan_retry":
+        index = 2
+        detail = "输出审查未通过，已在原计划末尾追加局部修复阶段"
     else:
         return None
 
-    return {
+    event = {
         "type": "progress",
         "index": index,
         "node": node_name,
         "detail": detail,
         "elapsed_ms": elapsed_ms,
     }
+    plan = update.get("task_plan") or state.get("task_plan")
+    if plan is not None:
+        event["task_plan"] = _dump(plan)
+    return event
 
 
 def _compact_progress_text(value: Any, limit: int = 88) -> str:

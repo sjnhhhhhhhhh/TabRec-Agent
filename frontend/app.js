@@ -48,6 +48,10 @@ const els = {
   topbarTitle: document.querySelector("#topbarTitle"),
   progress: [...document.querySelectorAll(".progress-step")],
   progressStatus: document.querySelector("#progressStatus"),
+  planPanel: document.querySelector("#planPanel"),
+  planSummary: document.querySelector("#planSummary"),
+  planContract: document.querySelector("#planContract"),
+  planSteps: document.querySelector("#planSteps"),
   modeButtons: [...document.querySelectorAll(".mode")],
   engineControl: document.querySelector("#engineControl"),
   engineOptions: [...document.querySelectorAll(".engine-option")],
@@ -143,6 +147,7 @@ function normalizeConversation(conversation) {
       artifacts: Array.isArray(turn.artifacts) ? turn.artifacts : [],
       status: turn.status === "running" ? "interrupted" : turn.status || "completed",
       progress: turn.progress || null,
+      plan: turn.plan || null,
     }));
   if (!turns.length) return null;
   return {
@@ -209,6 +214,7 @@ function restoreConversation(id) {
     renderArtifacts(turn.artifacts || [], content);
   });
   restoreConversationProgress(conversation);
+  renderPlan(conversation.turns.at(-1)?.plan || null);
   renderConversationList();
   renderPendingSelection(id);
   els.stream.scrollTop = els.stream.scrollHeight;
@@ -272,6 +278,46 @@ function resetProgress() {
   els.progressStatus.textContent = "等待任务";
 }
 
+function renderPlan(plan) {
+  if (!els.planPanel || !els.planSteps) return;
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  if (!steps.length) {
+    els.planPanel.hidden = true;
+    els.planSteps.innerHTML = "";
+    if (els.planContract) els.planContract.textContent = "";
+    if (els.planSummary) els.planSummary.textContent = "";
+    return;
+  }
+
+  const completed = steps.filter((step) => step.status === "completed").length;
+  els.planPanel.hidden = false;
+  els.planSummary.textContent = `${completed}/${steps.length}`;
+  els.planContract.textContent = plan.result_contract || plan.goal || "";
+  els.planSteps.innerHTML = steps
+    .map((step, index) => {
+      const status = ["pending", "in_progress", "completed", "blocked"].includes(step.status)
+        ? step.status
+        : "pending";
+      const icon = status === "completed" ? "✓" : status === "blocked" ? "!" : index + 1;
+      const statusLabel = {
+        pending: "等待执行",
+        in_progress: "执行中",
+        completed: "已完成",
+        blocked: "等待修复",
+      }[status];
+      return `
+        <li class="plan-step ${status}">
+          <span class="plan-step-marker" aria-hidden="true">${icon}</span>
+          <div class="plan-step-copy">
+            <strong>${escapeHtml(step.description || `阶段 ${index + 1}`)}</strong>
+            <small>${escapeHtml(statusLabel)}</small>
+          </div>
+        </li>
+      `;
+    })
+    .join("");
+}
+
 function restoreConversationProgress(conversation) {
   const latestTurn = conversation.turns.at(-1);
   if (!latestTurn?.progress) {
@@ -331,6 +377,7 @@ function beginConversationTurn(question) {
     context: null,
     status: "running",
     progress: { index: 0, detail: "正在提交问题", elapsedMs: null, node: "start" },
+    plan: null,
     createdDate: now.toISOString(),
   };
 
@@ -379,7 +426,18 @@ function clearArtifacts() {
       </div>
     `;
   }
+  renderPlan(null);
   resetProgress();
+}
+
+function renderArtifactPlaceholder() {
+  if (!els.artifactStack) return;
+  els.artifactStack.innerHTML = `
+    <div class="hint-card">
+      <strong>暂无溯源信息</strong>
+      <p>本轮暂未返回召回候选、证据行或引用位置。</p>
+    </div>
+  `;
 }
 
 function renderArtifacts(artifacts, contentNode) {
@@ -392,7 +450,7 @@ function renderArtifacts(artifacts, contentNode) {
       if (artifact.type === "evidence_table") renderEvidenceTable(artifact, els.artifactStack);
       if (artifact.type === "citations") renderCitations(artifact, els.artifactStack);
     });
-    if (!provenance.length) clearArtifacts();
+    if (!provenance.length) renderArtifactPlaceholder();
   }
 
   const bubble = contentNode?.closest(".bubble");
@@ -732,6 +790,7 @@ function normalizeBackendEvent(event) {
     return [
       { type: "delta", text: buildAnswerMarkdown(data) },
       { type: "turn_context", context: data.turn_context || null },
+      { type: "plan", plan: data.task_plan || null },
       { type: "artifacts", artifacts: buildArtifacts(data) },
     ];
   }
@@ -1048,9 +1107,18 @@ async function handleQuestion(question) {
             elapsedMs: event.elapsed_ms ?? null,
             node: event.node || "",
           };
-          updateTurn(job.conversationId, job.turnId, { progress, status: "running" });
+          const patch = { progress, status: "running" };
+          if (event.task_plan) patch.plan = event.task_plan;
+          updateTurn(job.conversationId, job.turnId, patch);
           if (state.activeConversationId === job.conversationId) {
             setProgress(progress.index, progress.detail, progress.elapsedMs, progress.node);
+            if (event.task_plan) renderPlan(event.task_plan);
+          }
+        }
+        if (event.type === "plan") {
+          updateTurn(job.conversationId, job.turnId, { plan: event.plan || null });
+          if (state.activeConversationId === job.conversationId) {
+            renderPlan(event.plan || null);
           }
         }
         if (event.type === "delta") {

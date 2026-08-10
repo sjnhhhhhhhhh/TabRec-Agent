@@ -826,6 +826,143 @@ button {
   line-height: 1.55;
 }
 
+.plan-panel {
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.82);
+  padding: 13px;
+  animation: riseIn 0.24s ease both;
+}
+
+.plan-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.plan-heading span {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.plan-heading h4 {
+  margin: 3px 0 0;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.plan-heading > small {
+  border-radius: 999px;
+  background: var(--accent-soft);
+  padding: 3px 8px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.plan-contract {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 8px 0 11px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.plan-steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plan-step {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 9px;
+  align-items: start;
+  border-radius: 6px;
+  padding: 7px 6px;
+  transition: background 0.18s ease;
+}
+
+.plan-step.in_progress {
+  background: rgba(37, 99, 235, 0.07);
+}
+
+.plan-step-marker {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 1px solid #cbd5e1;
+  border-radius: 50%;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.plan-step.in_progress .plan-step-marker {
+  border: 2px solid rgba(37, 99, 235, 0.22);
+  border-top-color: var(--accent);
+  color: transparent;
+  animation: planSpinner 0.8s linear infinite;
+}
+
+.plan-step.completed .plan-step-marker {
+  border-color: #22a06b;
+  background: #e8f7f0;
+  color: #147a50;
+}
+
+.plan-step.blocked .plan-step-marker {
+  border-color: #dc6803;
+  background: #fff4e5;
+  color: #b54708;
+}
+
+.plan-step-copy {
+  min-width: 0;
+}
+
+.plan-step-copy strong,
+.plan-step-copy small {
+  display: block;
+}
+
+.plan-step-copy strong {
+  color: #344054;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.plan-step-copy small {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.plan-step.in_progress .plan-step-copy strong,
+.plan-step.in_progress .plan-step-copy small {
+  color: var(--accent);
+}
+
+@keyframes planSpinner {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @keyframes progressPulse {
   0% {
     transform: translateX(-100%);
