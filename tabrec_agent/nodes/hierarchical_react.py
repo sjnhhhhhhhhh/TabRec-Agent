@@ -27,16 +27,20 @@ from .source_selector import selected_source_tables
 
 
 def create_pro_task_plan(state: AgentState) -> dict[str, Any]:
-    """Create a coarse, persistent plan for Pro without prescribing tool calls."""
+    """Choose direct ReAct or create a coarse plan after source reconnaissance."""
 
     existing = state.get("task_plan")
     if existing and existing.status == "active":
-        return {"route_history": [*state.get("route_history", []), "pro_plan_reused"]}
+        return {
+            "pro_execution_mode": "planned",
+            "route_history": [*state.get("route_history", []), "pro_plan_reused"],
+        }
 
     tables = selected_source_tables(state)
     query = state["input"].contextual_query()
     config = state["config"]
-    plan: IterativeTaskPlan
+    plan: IterativeTaskPlan | None
+    execution_mode = "planned"
     error_message = ""
     if not config.pro_hierarchical_plan_enabled:
         plan = _fallback_plan(query, state)
@@ -45,18 +49,29 @@ def create_pro_task_plan(state: AgentState) -> dict[str, Any]:
             if not planner_available(config):
                 raise RuntimeError("hierarchical planner unavailable")
             raw = _request_initial_plan(query, tables, state)
-            plan = _validate_initial_plan(raw, query, config.pro_plan_max_stages)
+            execution_mode, plan = _validate_planning_decision(
+                raw,
+                query,
+                min(config.pro_plan_max_stages, 4),
+            )
         except Exception as error:  # noqa: BLE001
             error_message = f"{type(error).__name__}: {error}"
             plan = _fallback_plan(query, state)
 
     updates: dict[str, Any] = {
         "task_plan": plan,
+        "pro_execution_mode": execution_mode,
         "pro_plan_revision_count": 0,
         "pro_stage_report": None,
         "route_history": [
             *state.get("route_history", []),
-            "pro_plan_created" if not error_message else "pro_plan_fallback",
+            (
+                "pro_direct_execution"
+                if execution_mode == "direct"
+                else "pro_plan_created"
+            )
+            if not error_message
+            else "pro_plan_fallback",
         ],
     }
     if error_message:
@@ -207,7 +222,7 @@ def advance_pro_task_plan(state: AgentState) -> dict[str, Any]:
 
 
 def revise_pro_task_plan(state: AgentState) -> dict[str, Any]:
-    """Insert one local repair stage; completed stages are never rewritten."""
+    """Revise only the blocked milestone without growing the outer plan."""
 
     plan = state.get("task_plan")
     report = state.get("pro_stage_report")
@@ -221,33 +236,34 @@ def revise_pro_task_plan(state: AgentState) -> dict[str, Any]:
         return _terminal_failure(state, "Blocked Pro stage is missing from the plan.")
     try:
         raw = _request_plan_revision(state, plan, report)
-        repair = TaskPlanStep.model_validate(raw["repair_step"])
+        revision = TaskPlanStep.model_validate(raw["revised_stage"])
     except Exception:  # noqa: BLE001
-        repair = TaskPlanStep(
-            step_id=f"repair_{revisions}_{blocked.step_id}",
-            description=(
-                report.next_step_suggestion
-                or f"Inspect the failure of stage {blocked.step_id} and repair it locally."
-            ),
-            action_type="local_repair",
-            depends_on=list(blocked.depends_on),
-            success_criteria=["The blocking observation is resolved with tool output."],
+        revision = blocked.model_copy(
+            update={
+                "status": "pending",
+                "observation": "",
+                "success_criteria": list(
+                    dict.fromkeys(
+                        [
+                            *blocked.success_criteria,
+                            report.next_step_suggestion
+                            or "Resolve the blocking observation with workbook tool output.",
+                        ]
+                    )
+                ),
+            }
+        )
+    else:
+        revision = revision.model_copy(
+            update={
+                "step_id": blocked.step_id,
+                "status": "pending",
+                "observation": "",
+                "depends_on": list(blocked.depends_on),
+            }
         )
 
-    existing_ids = {step.step_id for step in plan.steps}
-    if repair.step_id in existing_ids:
-        repair = repair.model_copy(update={"step_id": f"repair_{revisions}_{blocked.step_id}"})
-    steps: list[TaskPlanStep] = []
-    for step in plan.steps:
-        if step.step_id == blocked.step_id:
-            step = step.model_copy(
-                update={
-                    "status": "pending",
-                    "depends_on": list(dict.fromkeys([*step.depends_on, repair.step_id])),
-                }
-            )
-            steps.append(repair)
-        steps.append(step)
+    steps = [revision if step.step_id == blocked.step_id else step for step in plan.steps]
     updated = plan.model_copy(
         update={"steps": steps, "iteration": plan.iteration + 1, "status": "active"}
     )
@@ -255,15 +271,16 @@ def revise_pro_task_plan(state: AgentState) -> dict[str, Any]:
         "task_plan": updated,
         "pro_stage_report": None,
         "pro_plan_revision_count": revisions,
+        "repair_feedback": report.summary,
         "route_history": [
             *state.get("route_history", []),
-            f"pro_plan_local_revision:{repair.step_id}",
+            f"pro_plan_stage_revised:{blocked.step_id}",
         ],
     }
 
 
 def prepare_pro_plan_retry(state: AgentState) -> dict[str, Any]:
-    """Turn output-review feedback into one extra plan stage."""
+    """Reopen the final milestone with review feedback instead of growing the plan."""
 
     verification = state.get("verification")
     review = state.get("artifact_review")
@@ -278,16 +295,19 @@ def prepare_pro_plan_retry(state: AgentState) -> dict[str, Any]:
     retry_count = dict(state.get("retry_count", {}))
     retry_count["pro_output_repair"] = retry_count.get("pro_output_repair", 0) + 1
     suffix = plan.iteration + 1
-    repair = TaskPlanStep(
-        step_id=f"review_repair_{suffix}",
-        description=f"Repair only the rejected output contract: {feedback}",
-        action_type="review_repair",
-        depends_on=[step.step_id for step in plan.steps if step.status == "completed"],
-        success_criteria=[feedback],
+    final_step = plan.steps[-1]
+    reopened = final_step.model_copy(
+        update={
+            "status": "pending",
+            "observation": "",
+            "success_criteria": list(
+                dict.fromkeys([*final_step.success_criteria, feedback])
+            ),
+        }
     )
     plan = plan.model_copy(
         update={
-            "steps": [*plan.steps, repair],
+            "steps": [*plan.steps[:-1], reopened],
             "status": "active",
             "iteration": suffix,
         }
@@ -301,8 +321,12 @@ def prepare_pro_plan_retry(state: AgentState) -> dict[str, Any]:
         "verification": None,
         "final_answer": None,
         "artifact_review": None,
-        "route_history": [*state.get("route_history", []), "pro_review_repair_added"],
+        "route_history": [*state.get("route_history", []), "pro_final_stage_reopened"],
     }
+
+
+def route_after_pro_planning(state: AgentState) -> str:
+    return "direct" if state.get("pro_execution_mode") == "direct" else "planned"
 
 
 def route_after_pro_plan_progress(state: AgentState) -> str:
@@ -336,29 +360,52 @@ def _request_initial_plan(query: str, tables: list[Any], state: AgentState) -> d
         for index, table in enumerate(tables)
     ]
     route = state.get("task_route")
+    selected_ids = {table.table_id for table in tables}
+    reconnaissance = [
+        {
+            "table_id": inspection.table_id,
+            "summary": inspection.summary,
+            "time_range": inspection.time_range,
+            "unit_notes": inspection.unit_notes,
+            "matched_terms": inspection.matched_terms,
+            "matched_rows": inspection.matched_rows[:3],
+            "sample_rows": inspection.sample_rows[:3],
+            "parser_issues": inspection.parser_issues,
+        }
+        for inspection in state.get("candidate_inspections", [])
+        if inspection.table_id in selected_ids
+    ]
     prompt = f"""
-Create a coarse execution plan for an Excel analysis agent. The plan is an outer
-contract, not a list of tool calls. Each stage will be solved by its own local
-ReAct loop, so describe observable outcomes and success criteria, not exact code.
+Decide whether this Excel task needs an outer plan after source reconnaissance.
+A direct lookup, one filter, one aggregation, or one chart from already identified
+columns should use execution_mode "direct" and no steps. Use "planned" only when
+the task has multiple genuinely distinct business outcomes, such as resolving an
+ambiguous structure before analysis, deriving a semantic dimension before an
+aggregation, joining sheets, or producing several dependent deliverables.
 
-Use one stage for a truly direct lookup and two to four stages for tasks that need
-structural inspection, semantic derivation, calculation, comparison or charts.
-Keep the user's goal unchanged. Include a final stage that produces grounded data
-and any requested artifact. Return JSON only:
-{{"result_contract":"...","steps":[{{"step_id":"s1","description":"...",
+For planned work, create two to four coarse milestones. A milestone describes an
+observable business outcome and may contain many tool calls in its local ReAct
+loop. Do not create separate milestones for locating a row, extracting a value,
+validating a value, formatting prose, or returning the answer. Do not prescribe
+tools or code. The final milestone should include any requested artifact and its
+validation rather than adding a separate "answer user" stage. Return JSON only:
+{{"execution_mode":"direct|planned","reason":"...","result_contract":"...",
+"steps":[{{"step_id":"s1","description":"...",
 "action_type":"inspect|transform|analyze|deliver","depends_on":[],
 "success_criteria":["observable condition"]}}]}}
 
 User goal: {query}
 Task route: {json.dumps(route.model_dump() if route else None, ensure_ascii=False)}
 Selected source manifest: {json.dumps(manifest, ensure_ascii=False, default=str)}
+Source reconnaissance: {json.dumps(reconnaissance, ensure_ascii=False, default=str)}
 """.strip()
     content = chat_with_qwen(
         [
             {
                 "role": "system",
                 "content": (
-                    "Write a compact hierarchical task plan. "
+                    "Choose direct execution unless coarse planning adds real value. "
+                    "When needed, write only stable business milestones. "
                     "Return strict JSON only."
                 ),
             },
@@ -377,12 +424,13 @@ def _request_plan_revision(
     report: PlanStageReport,
 ) -> dict[str, Any]:
     prompt = f"""
-The current stage of a hierarchical Excel task plan is blocked. Add exactly one
-small repair stage before retrying it. Do not rewrite completed stages and do not
-change the user goal. The repair stage is itself executed by ReAct, so specify an
-outcome rather than a tool sequence. Return JSON only:
-{{"repair_step":{{"step_id":"repair_unique","description":"...",
-"action_type":"local_repair","depends_on":[],"success_criteria":["..."]}}}}
+The current milestone of a hierarchical Excel task plan is blocked. Revise only
+that milestone so its local ReAct loop can try a different strategy. Do not add a
+new milestone, rewrite completed milestones, change dependencies, prescribe tool
+calls, or change the user goal. Keep the same step_id. Return JSON only:
+{{"revised_stage":{{"step_id":"same_id","description":"...",
+"action_type":"inspect|transform|analyze|deliver","depends_on":[],
+"success_criteria":["observable outcome"]}}}}
 
 Plan: {json.dumps(plan.model_dump(), ensure_ascii=False, default=str)}
 Blocked report: {json.dumps(report.model_dump(), ensure_ascii=False, default=str)}
@@ -397,7 +445,7 @@ Recent tool observations: {json.dumps(
             {
                 "role": "system",
                 "content": (
-                    "Patch only the blocked part of a persistent plan. "
+                    "Revise only the blocked milestone without growing the plan. "
                     "Return strict JSON only."
                 ),
             },
@@ -410,21 +458,37 @@ Recent tool observations: {json.dumps(
     return _extract_json(content)
 
 
-def _validate_initial_plan(raw: dict[str, Any], goal: str, max_stages: int) -> IterativeTaskPlan:
+def _validate_planning_decision(
+    raw: dict[str, Any],
+    goal: str,
+    max_stages: int,
+) -> tuple[str, IterativeTaskPlan | None]:
+    execution_mode = str(raw.get("execution_mode") or "planned").strip().lower()
+    if execution_mode == "direct":
+        return "direct", None
+    if execution_mode != "planned":
+        raise ValueError(f"Unknown Pro execution mode: {execution_mode}")
     steps = [TaskPlanStep.model_validate(item) for item in raw.get("steps", [])]
     if not steps:
         raise ValueError("Planner returned no stages")
     steps = steps[:max_stages]
+    if len(steps) == 1:
+        return "direct", None
     ids = {step.step_id for step in steps}
     if len(ids) != len(steps):
         raise ValueError("Planner returned duplicate step ids")
     for step in steps:
         if any(dependency not in ids for dependency in step.depends_on):
             raise ValueError(f"Unknown dependency in stage {step.step_id}")
-    return IterativeTaskPlan(
-        goal=goal,
-        result_contract=str(raw.get("result_contract") or "A grounded answer with evidence."),
-        steps=steps,
+    return (
+        "planned",
+        IterativeTaskPlan(
+            goal=goal,
+            result_contract=str(
+                raw.get("result_contract") or "A grounded answer with evidence."
+            ),
+            steps=steps,
+        ),
     )
 
 

@@ -10,6 +10,7 @@ from tabrec_agent.nodes.hierarchical_react import (
     create_pro_task_plan,
     prepare_pro_plan_retry,
     revise_pro_task_plan,
+    route_after_pro_planning,
     route_after_pro_plan_progress,
     route_after_pro_plan_revision,
     run_pro_plan_stage,
@@ -89,6 +90,7 @@ def test_outer_plan_is_coarse_and_persisted(monkeypatch):
         hierarchical_react,
         "_request_initial_plan",
         lambda *args: {
+            "execution_mode": "planned",
             "result_contract": "答案和图表可溯源",
             "steps": [
                 {
@@ -113,6 +115,35 @@ def test_outer_plan_is_coarse_and_persisted(monkeypatch):
     assert [step.step_id for step in update["task_plan"].steps] == ["inspect", "deliver"]
     assert update["task_plan"].steps[0].tool_name is None
     assert update["route_history"][-1] == "pro_plan_created"
+
+
+def test_direct_lookup_skips_outer_plan(monkeypatch):
+    monkeypatch.setattr(hierarchical_react, "planner_available", lambda _: True)
+    monkeypatch.setattr(
+        hierarchical_react,
+        "_request_initial_plan",
+        lambda *args: {
+            "execution_mode": "direct",
+            "reason": "One grounded lookup does not benefit from milestones.",
+            "result_contract": "Return one teacher name with row evidence.",
+            "steps": [],
+        },
+    )
+
+    update = create_pro_task_plan(
+        _state(
+            input=InputPayload(
+                user_query="x年级x班1的班主任是谁",
+                oracle_workbook_paths=["/tmp/wb.xlsx"],
+            ),
+            task_route=TaskRoute(operation="lookup"),
+        )
+    )
+
+    assert update["pro_execution_mode"] == "direct"
+    assert update["task_plan"] is None
+    assert route_after_pro_planning({**_state(), **update}) == "direct"
+    assert update["route_history"][-1] == "pro_direct_execution"
 
 
 def test_each_stage_gets_its_own_local_react_contract(monkeypatch):
@@ -172,7 +203,7 @@ def test_stage_progress_preserves_completed_work_and_advances():
     assert route_after_pro_plan_progress(routed_state) == "continue"
 
 
-def test_local_replan_inserts_repair_without_rewriting_completed_step(monkeypatch):
+def test_local_replan_revises_blocked_stage_without_growing_plan(monkeypatch):
     plan = _plan().model_copy(
         update={
             "steps": [
@@ -191,10 +222,10 @@ def test_local_replan_inserts_repair_without_rewriting_completed_step(monkeypatc
         hierarchical_react,
         "_request_plan_revision",
         lambda *args: {
-            "repair_step": {
-                "step_id": "repair_chart_data",
-                "description": "生成可渲染的聚合结果",
-                "action_type": "local_repair",
+            "revised_stage": {
+                "step_id": "deliver",
+                "description": "重新生成可渲染的聚合结果并完成图表",
+                "action_type": "deliver",
                 "depends_on": ["inspect"],
                 "success_criteria": ["得到数值型 x/y 结果"],
             }
@@ -202,12 +233,13 @@ def test_local_replan_inserts_repair_without_rewriting_completed_step(monkeypatc
     )
 
     update = revise_pro_task_plan(_state(task_plan=plan, pro_stage_report=report))
-    steps = {step.step_id: step for step in update["task_plan"].steps}
+    steps = update["task_plan"].steps
 
-    assert steps["inspect"].status == "completed"
-    assert steps["repair_chart_data"].status == "pending"
-    assert steps["deliver"].status == "pending"
-    assert "repair_chart_data" in steps["deliver"].depends_on
+    assert len(steps) == 2
+    assert steps[0].step_id == "inspect" and steps[0].status == "completed"
+    assert steps[1].step_id == "deliver" and steps[1].status == "pending"
+    assert steps[1].description == "重新生成可渲染的聚合结果并完成图表"
+    assert update["repair_feedback"] == "图表缺少可用结果行"
 
 
 def test_exhausted_revision_budget_routes_to_verification_instead_of_looping():
@@ -266,7 +298,7 @@ def test_total_stage_budget_blocks_plan_before_graph_recursion_limit():
     assert route_after_pro_plan_progress({**_state(), **update}) == "verify"
 
 
-def test_review_failure_adds_one_repair_stage():
+def test_review_failure_reopens_final_stage_without_growing_plan():
     plan = _plan().model_copy(
         update={
             "steps": [step.model_copy(update={"status": "completed"}) for step in _plan().steps],
@@ -285,6 +317,7 @@ def test_review_failure_adds_one_repair_stage():
     )
 
     assert update["task_plan"].status == "active"
+    assert len(update["task_plan"].steps) == 2
     assert all(step.status == "completed" for step in update["task_plan"].steps[:-1])
-    assert update["task_plan"].steps[-1].action_type == "review_repair"
-    assert "图表横轴标签错误" in update["task_plan"].steps[-1].description
+    assert update["task_plan"].steps[-1].status == "pending"
+    assert "图表横轴标签错误" in update["task_plan"].steps[-1].success_criteria

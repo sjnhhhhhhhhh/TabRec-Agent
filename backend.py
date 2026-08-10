@@ -460,7 +460,10 @@ def _node_progress_event(
         plan = update.get("task_plan") or state.get("task_plan")
         step_count = len(getattr(plan, "steps", []) or [])
         index = 1
-        detail = f"已生成 {step_count} 个可验收阶段，准备执行第一阶段"
+        if update.get("pro_execution_mode") == "direct":
+            detail = "任务无需外围拆分，直接进入 ReAct 执行"
+        else:
+            detail = f"已生成 {step_count} 个业务里程碑，准备执行第一阶段"
     elif node_name == "run_pro_plan_stage":
         plan = update.get("task_plan") or state.get("task_plan")
         active = next(

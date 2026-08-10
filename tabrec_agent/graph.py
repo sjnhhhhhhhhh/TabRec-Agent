@@ -30,6 +30,7 @@ from .nodes import (
     route_intent,
     review_output,
     route_after_source_selection,
+    route_after_pro_planning,
     route_after_pro_plan_progress,
     route_after_pro_plan_revision,
     run_langchain_react,
@@ -169,8 +170,10 @@ def route_after_langchain_verification(state: AgentState) -> str:
         return "review"
     config = state.get("config") or MainAgentConfig()
     if config.pro_hierarchical_plan_enabled:
+        if state.get("pro_execution_mode") == "direct":
+            return "retry_direct" if state.get("react_step", 0) <= config.max_retries else "review"
         repairs = state.get("retry_count", {}).get("pro_output_repair", 0)
-        return "retry" if repairs < config.max_retries else "review"
+        return "retry_plan" if repairs < config.max_retries else "review"
     if state.get("react_step", 0) <= config.max_retries:
         return "retry"
     return "review"
@@ -183,7 +186,11 @@ def route_after_langchain_review(state: AgentState) -> str:
     config = state.get("config") or MainAgentConfig()
     if state.get("review_step", 0) >= config.output_review_max_steps:
         return "finish"
-    return "retry"
+    return (
+        "retry_direct"
+        if state.get("pro_execution_mode") == "direct"
+        else "retry_plan"
+    )
 
 
 def build_react_graph(checkpointer=None):
@@ -277,6 +284,8 @@ def build_langchain_react_graph(checkpointer=None):
     graph.add_node("profile_source_candidates", profile_source_candidates)
     graph.add_node("select_source_with_react", select_source_with_react)
     graph.add_node("resolve_source_selection", resolve_source_selection)
+    graph.add_node("mark_direct_react_step", mark_react_step)
+    graph.add_node("run_langchain_react", run_langchain_react)
     graph.add_node("mark_react_step", mark_react_step)
     graph.add_node("create_pro_task_plan", create_pro_task_plan)
     graph.add_node("run_pro_plan_stage", run_pro_plan_stage)
@@ -284,6 +293,7 @@ def build_langchain_react_graph(checkpointer=None):
     graph.add_node("revise_pro_task_plan", revise_pro_task_plan)
     graph.add_node("verify_langchain_react", verify_langchain_react)
     graph.add_node("prepare_pro_plan_retry", prepare_pro_plan_retry)
+    graph.add_node("prepare_langchain_retry", prepare_langchain_retry)
     graph.add_node("mark_review_step", mark_review_step)
     graph.add_node("review_output", review_output)
     graph.add_node("synthesize", synthesize)
@@ -315,7 +325,16 @@ def build_langchain_react_graph(checkpointer=None):
         },
     )
     graph.add_edge("resolve_source_selection", "create_pro_task_plan")
-    graph.add_edge("create_pro_task_plan", "mark_react_step")
+    graph.add_conditional_edges(
+        "create_pro_task_plan",
+        route_after_pro_planning,
+        {
+            "direct": "mark_direct_react_step",
+            "planned": "mark_react_step",
+        },
+    )
+    graph.add_edge("mark_direct_react_step", "run_langchain_react")
+    graph.add_edge("run_langchain_react", "verify_langchain_react")
     graph.add_edge("mark_react_step", "run_pro_plan_stage")
     graph.add_edge("run_pro_plan_stage", "advance_pro_task_plan")
     graph.add_conditional_edges(
@@ -344,10 +363,12 @@ def build_langchain_react_graph(checkpointer=None):
             # and only then is it reviewed. Skipping this was letting tool names
             # reach the user.
             "review": "answer_agent",
-            "retry": "prepare_pro_plan_retry",
+            "retry_plan": "prepare_pro_plan_retry",
+            "retry_direct": "prepare_langchain_retry",
         },
     )
     graph.add_edge("prepare_pro_plan_retry", "mark_react_step")
+    graph.add_edge("prepare_langchain_retry", "mark_direct_react_step")
     graph.add_edge("answer_agent", "mark_review_step")
     graph.add_edge("mark_review_step", "review_output")
     graph.add_conditional_edges(
@@ -355,7 +376,8 @@ def build_langchain_react_graph(checkpointer=None):
         route_after_langchain_review,
         {
             "finish": END,
-            "retry": "prepare_pro_plan_retry",
+            "retry_plan": "prepare_pro_plan_retry",
+            "retry_direct": "prepare_langchain_retry",
         },
     )
     # Only reachable from the no-hits branch, which has no answer to rewrite.

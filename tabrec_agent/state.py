@@ -1,4 +1,4 @@
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from .schemas import (
     AgentError,
@@ -54,6 +54,7 @@ class AgentState(TypedDict, total=False):
     compute_agent_request: ComputeAgentRequest
     query_spec: QuerySpec
     task_plan: IterativeTaskPlan
+    pro_execution_mode: Literal["direct", "planned"]
     pro_stage_report: PlanStageReport
     pro_plan_revision_count: int
     compute_result: ComputeResult
