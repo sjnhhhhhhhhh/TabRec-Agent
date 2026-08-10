@@ -10,6 +10,7 @@ from .hierarchical_react import (
     prepare_pro_plan_retry,
     revise_pro_task_plan,
     route_after_pro_plan_progress,
+    route_after_pro_plan_revision,
     run_pro_plan_stage,
 )
 from .build_rag_context import build_rag_context
@@ -49,6 +50,7 @@ __all__ = [
     "prepare_pro_plan_retry",
     "revise_pro_task_plan",
     "route_after_pro_plan_progress",
+    "route_after_pro_plan_revision",
     "run_pro_plan_stage",
     "build_rag_context",
     "call_compute_agent",

@@ -159,6 +159,14 @@ def advance_pro_task_plan(state: AgentState) -> dict[str, Any]:
             "status": "completed" if completed else "active",
         }
     )
+    if not completed and state.get("react_total_steps", 0) >= state[
+        "config"
+    ].react_total_max_steps:
+        return _terminal_failure(
+            state,
+            "Pro plan exhausted its total stage execution budget.",
+            plan=plan,
+        )
     updates: dict[str, Any] = {
         "task_plan": plan,
         "route_history": [
@@ -305,6 +313,13 @@ def route_after_pro_plan_progress(state: AgentState) -> str:
     if report and report.status == "blocked":
         return "revise"
     return "continue"
+
+
+def route_after_pro_plan_revision(state: AgentState) -> str:
+    """Do not re-enter execution after a terminal local-revision failure."""
+
+    plan = state.get("task_plan")
+    return "verify" if not plan or plan.status == "blocked" else "continue"
 
 
 def _request_initial_plan(query: str, tables: list[Any], state: AgentState) -> dict[str, Any]:
@@ -562,8 +577,13 @@ def _stage_failure(
     }
 
 
-def _terminal_failure(state: AgentState, message: str) -> dict[str, Any]:
-    plan = state.get("task_plan")
+def _terminal_failure(
+    state: AgentState,
+    message: str,
+    *,
+    plan: IterativeTaskPlan | None = None,
+) -> dict[str, Any]:
+    plan = plan or state.get("task_plan")
     if plan:
         plan = plan.model_copy(update={"status": "blocked"})
     return {

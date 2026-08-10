@@ -31,6 +31,7 @@ from .nodes import (
     review_output,
     route_after_source_selection,
     route_after_pro_plan_progress,
+    route_after_pro_plan_revision,
     run_langchain_react,
     run_pro_plan_stage,
     select_source_with_react,
@@ -326,7 +327,14 @@ def build_langchain_react_graph(checkpointer=None):
             "verify": "verify_langchain_react",
         },
     )
-    graph.add_edge("revise_pro_task_plan", "mark_react_step")
+    graph.add_conditional_edges(
+        "revise_pro_task_plan",
+        route_after_pro_plan_revision,
+        {
+            "continue": "mark_react_step",
+            "verify": "verify_langchain_react",
+        },
+    )
     graph.add_conditional_edges(
         "verify_langchain_react",
         route_after_langchain_verification,

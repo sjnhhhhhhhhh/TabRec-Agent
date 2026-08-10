@@ -11,6 +11,7 @@ from tabrec_agent.nodes.hierarchical_react import (
     prepare_pro_plan_retry,
     revise_pro_task_plan,
     route_after_pro_plan_progress,
+    route_after_pro_plan_revision,
     run_pro_plan_stage,
 )
 from tabrec_agent.schemas import (
@@ -207,6 +208,62 @@ def test_local_replan_inserts_repair_without_rewriting_completed_step(monkeypatc
     assert steps["repair_chart_data"].status == "pending"
     assert steps["deliver"].status == "pending"
     assert "repair_chart_data" in steps["deliver"].depends_on
+
+
+def test_exhausted_revision_budget_routes_to_verification_instead_of_looping():
+    plan = _plan().model_copy(
+        update={
+            "steps": [
+                _plan().steps[0].model_copy(update={"status": "completed"}),
+                _plan().steps[1].model_copy(update={"status": "blocked"}),
+            ]
+        }
+    )
+    report = PlanStageReport(
+        step_id="deliver",
+        status="blocked",
+        summary="still blocked",
+    )
+    state = _state(
+        task_plan=plan,
+        pro_stage_report=report,
+        pro_plan_revision_count=MainAgentConfig().pro_plan_max_revisions,
+    )
+
+    update = revise_pro_task_plan(state)
+
+    assert update["task_plan"].status == "blocked"
+    assert route_after_pro_plan_revision({**state, **update}) == "verify"
+
+
+def test_total_stage_budget_blocks_plan_before_graph_recursion_limit():
+    plan = _plan().model_copy(
+        update={
+            "steps": [
+                _plan().steps[0].model_copy(update={"status": "in_progress"}),
+                _plan().steps[1],
+            ]
+        }
+    )
+    report = PlanStageReport(
+        step_id="inspect",
+        status="blocked",
+        summary="no progress",
+    )
+    config = MainAgentConfig(react_total_max_steps=2)
+
+    update = advance_pro_task_plan(
+        _state(
+            config=config,
+            task_plan=plan,
+            pro_stage_report=report,
+            react_total_steps=2,
+        )
+    )
+
+    assert update["task_plan"].status == "blocked"
+    assert update["compute_result"].success is False
+    assert route_after_pro_plan_progress({**_state(), **update}) == "verify"
 
 
 def test_review_failure_adds_one_repair_stage():
