@@ -24,6 +24,7 @@ from tabrec_agent.nodes.hierarchical_react import (
 )
 from tabrec_agent.schemas import (
     ArtifactReview,
+    FinalAnswer,
     InputPayload,
     IterativeTaskPlan,
     MainAgentConfig,
@@ -346,8 +347,28 @@ def test_terminal_blocked_plan_does_not_enter_output_retry():
         ),
     )
 
-    assert route_after_langchain_verification(state) == "review"
+    # Must not retry: the plan is terminally blocked. And with no answer to hand
+    # onward it goes to synthesize, because answer_agent only rewrites an existing
+    # draft and would leave the run ending with no final_answer at all.
+    assert route_after_langchain_verification(state) == "give_up"
     assert route_after_langchain_review(state) == "finish"
+
+
+def test_a_blocked_plan_that_still_produced_an_answer_is_reviewed():
+    """Giving up is about having nothing to say, not about the plan's status."""
+    plan = _plan().model_copy(update={"status": "blocked"})
+    state = _state(
+        task_plan=plan,
+        pro_execution_mode="planned",
+        final_answer=FinalAnswer(answer="华东营收最高。", confidence=0.5),
+        verification=VerificationResult(
+            passed=False,
+            reason="阶段预算耗尽",
+            retry_target="react_loop",
+        ),
+    )
+
+    assert route_after_langchain_verification(state) == "review"
 
 
 def test_review_failure_reopens_final_stage_without_growing_plan():

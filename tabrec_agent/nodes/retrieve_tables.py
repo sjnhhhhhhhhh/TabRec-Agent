@@ -43,7 +43,14 @@ def retrieve_tables(state: AgentState) -> dict:
             if reused["retrieval_hits"]:
                 return reused
 
-        result = search_mimo_rag(retrieval_query, top_k=input_payload.top_k)
+        config = state.get("config")
+        result = search_mimo_rag(
+            retrieval_query,
+            top_k=input_payload.top_k,
+            timeout_seconds=(
+                config.retrieval_timeout_seconds if config is not None else None
+            ),
+        )
         if context and decision and decision.mode == "extend_source":
             previous = _load_conversation_source(
                 retrieval_query,

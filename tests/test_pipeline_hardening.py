@@ -4,7 +4,10 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from tabrec_agent import runtime
+from tabrec_agent.schemas import InputPayload
 from tabrec_agent.integrations import header_parser
 from tabrec_agent.nodes.answer_agent import _execution_view
 from tabrec_agent.nodes.output_review import _review_execution_view
@@ -65,6 +68,48 @@ def test_a_fresh_pending_run_survives():
 
     assert runtime._expire_pending(now=110.0) == []
     assert "live" in runtime.PENDING_STARTED_AT
+
+
+class _SpyCheckpointer:
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    def delete_thread(self, thread_id: str) -> None:
+        self.deleted.append(thread_id)
+
+
+class _ExplodingAgent:
+    """Stands in for a run that dies inside the graph."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def initial_state(self, payload):
+        return {"input": payload}
+
+    def stream(self, payload, thread_id):
+        raise RuntimeError("sandbox died")
+        yield  # pragma: no cover - makes this a generator
+
+
+def test_a_failed_run_does_not_leak_its_checkpoint(monkeypatch):
+    """The exception path used to re-raise without any cleanup.
+
+    A failed run was never deleted from the checkpointer and — because it is not
+    an interrupt — never registered in PENDING_STARTED_AT either, so the TTL
+    sweep could not reach it. Every backend error leaked one whole AgentState.
+    """
+    spy = _SpyCheckpointer()
+    monkeypatch.setattr(runtime, "GRAPH_CHECKPOINTER", spy)
+    monkeypatch.setattr(runtime, "MainAgent", _ExplodingAgent)
+    runtime.PENDING_STARTED_AT.clear()
+
+    payload = InputPayload(index_name="mock", user_query="随便问一句")
+    with pytest.raises(RuntimeError, match="sandbox died"):
+        runtime.execute_agent(payload)
+
+    assert spy.deleted, "the dead run's checkpoint was never released"
+    assert not runtime.PENDING_STARTED_AT
 
 
 def test_preview_rows_are_not_offered_to_the_answer_writer():

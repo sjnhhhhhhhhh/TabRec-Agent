@@ -133,3 +133,11 @@ def record_llm_call(**kwargs: Any) -> None:
     collector = _CURRENT_METRICS.get()
     if collector is not None:
         collector.record_llm(**kwargs)
+    # Outside the None check on purpose. Calls made with no request in context —
+    # index building, header parsing at ingest time — have no per-request
+    # collector but are exactly the paid traffic that must stay visible in
+    # monitoring. Imported here to keep the optional dependency off this module's
+    # import path.
+    from tabrec_agent import prom_metrics
+
+    prom_metrics.record_llm(**kwargs)

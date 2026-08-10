@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from tabrec_agent.schemas import FinalAnswer
+from tabrec_agent.schemas import ComputeResult, FinalAnswer
 from tabrec_agent.state import AgentState
 
 
@@ -55,6 +56,27 @@ def synthesize(state: AgentState) -> dict:
             )
         }
 
+    if not result.success:
+        # _deterministic_answer describes a result; there is none. Its fallback is
+        # `str(result.value or "已完成分析。")`, and a failed run has no value, so
+        # letting it through would report success for a run that produced nothing.
+        return {
+            "final_answer": FinalAnswer(
+                answer=_failure_answer(state, result),
+                confidence=0.0,
+                citations=result.cited_cells,
+                warnings=[
+                    reason
+                    for reason in (
+                        result.error,
+                        verification.reason if verification else None,
+                    )
+                    if reason
+                ],
+            ),
+            "errors": state.get("errors", []),
+        }
+
     deterministic_answer = _deterministic_answer(state)
     warnings = []
     confidence = 0.9
@@ -71,6 +93,63 @@ def synthesize(state: AgentState) -> dict:
         ),
         "errors": state.get("errors", []),
     }
+
+
+def _failure_answer(state: AgentState, result: ComputeResult) -> str:
+    """Say what was tried and what the user can do, naming the tables we used.
+
+    The dominant cause is retrieval landing on the wrong sheet, and the user is
+    the only one who can tell. Listing the tables we actually worked on is what
+    makes that diagnosable from the answer alone.
+    """
+
+    lines = ["没能在选定的表格上得出可靠结论。"]
+
+    tables = state.get("retrieved_tables") or []
+    hit_ids = {hit.table_id for hit in (state.get("retrieval_hits") or [])}
+    used = [table for table in tables if table.table_id in hit_ids] or tables
+    if used:
+        lines.append("")
+        lines.append("本次使用的数据来源：")
+        lines.extend(
+            f"- {Path(table.workbook_id).name} / {table.sheet_name}"
+            for table in used[:5]
+        )
+
+    plan = state.get("task_plan")
+    done = [
+        step for step in getattr(plan, "steps", []) or [] if step.status == "completed"
+    ]
+    if done:
+        lines.append("")
+        lines.append("已完成的步骤：")
+        # The observation is what was actually found, which is more use for
+        # spotting a wrong table than the step's own description.
+        lines.extend(
+            f"- {step.description}——{step.observation}"
+            if step.observation
+            else f"- {step.description}"
+            for step in done[:5]
+        )
+
+    blocked = next(
+        (
+            step
+            for step in getattr(plan, "steps", []) or []
+            if step.status == "blocked" and step.observation
+        ),
+        None,
+    )
+    if blocked is not None:
+        lines.append("")
+        lines.append(f"卡在这一步：{blocked.description}——{blocked.observation}")
+
+    lines.append("")
+    lines.append(
+        "如果上面的数据来源不是你想问的表，请在问题里点明工作簿或工作表名称；"
+        "如果来源正确，请补充具体的字段、口径或时间范围后重试。"
+    )
+    return "\n".join(lines)
 
 
 def _deterministic_answer(state: AgentState) -> str:

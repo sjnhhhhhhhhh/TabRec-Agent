@@ -81,6 +81,13 @@ class MainAgentConfig(BaseModel):
     follow_up_router_model: str = "qwen-turbo"
     planner_timeout_seconds: int = 35
     planner_max_retries: int = 1
+    # Per-call timeouts bound one socket read; this bounds the whole run. Without
+    # it a planned Pro run can hold a connection open for the product of every
+    # per-call timeout. None disables the budget (benchmarks and offline batches).
+    request_deadline_seconds: float | None = Field(default=180.0, ge=10.0)
+    # The retriever is the algorithm team's cloud BGE-M3 behind a third-party
+    # package we do not control, so the ceiling has to live on our side.
+    retrieval_timeout_seconds: float = Field(default=25.0, ge=1.0, le=120.0)
     graph_recursion_limit: int = Field(default=80, ge=10, le=1000)
     llm_max_calls_per_run: int | None = Field(default=None, ge=1)
     exploration_confidence_threshold: float = 0.6

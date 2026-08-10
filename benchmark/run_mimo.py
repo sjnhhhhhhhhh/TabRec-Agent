@@ -187,8 +187,14 @@ def _parse_args() -> argparse.Namespace:
 def _agent_config(rule_only: bool, react_engine: str) -> MainAgentConfig:
     # execute_agent only derives the engine when no config is passed, and this
     # runner always passes one, so the choice has to be set here.
+    # Offline accuracy runs must not be cut off by the interactive wall-clock
+    # budget: a case that times out would be scored as a wrong answer and would
+    # silently depress the measured accuracy of whichever engine is slower.
     if not rule_only:
-        return MainAgentConfig(react_engine=react_engine)
+        return MainAgentConfig(
+            react_engine=react_engine,
+            request_deadline_seconds=None,
+        )
     # The header parser reads its mode from the environment rather than the
     # config, so --rule-only has to disable it here to actually cost no tokens.
     os.environ["TABREC_HEADER_PARSER_MODE"] = "rule"
@@ -197,6 +203,7 @@ def _agent_config(rule_only: bool, react_engine: str) -> MainAgentConfig:
         planner_provider="rule",
         enable_llm_synthesis=False,
         enable_llm_review=False,
+        request_deadline_seconds=None,
     )
 
 

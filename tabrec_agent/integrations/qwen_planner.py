@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from tabrec_agent.header_quality import header_warning
+from tabrec_agent.deadline import DeadlineExceeded, bounded_timeout, remaining_seconds
 from tabrec_agent.metrics import ensure_llm_call_budget, record_llm_call
 from tabrec_agent.planner_skill import load_planner_execution_strategy_skill
 from tabrec_agent.schemas import (
@@ -705,7 +706,10 @@ def _chat_completion(
     started_at = time.monotonic()
     for attempt in range(attempts):
         try:
-            with urlopen(request, timeout=config.planner_timeout_seconds) as response:
+            # Shrinks as the run ages, and raises DeadlineExceeded once there is
+            # not enough budget left for the call to plausibly succeed.
+            call_timeout = bounded_timeout(float(config.planner_timeout_seconds))
+            with urlopen(request, timeout=call_timeout) as response:
                 data = json.loads(response.read().decode("utf-8"))
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
                 prompt_tokens = _usage_int(usage, "prompt_tokens", "input_tokens")
@@ -733,6 +737,19 @@ def _chat_completion(
                     success=True,
                 )
                 return str(data["choices"][0]["message"]["content"])
+        except DeadlineExceeded:
+            # Subclasses TimeoutError, so it must be caught ahead of the retry
+            # branch below: retrying a run that is already out of budget only
+            # burns the caller's remaining patience.
+            record_llm_call(
+                purpose=purpose,
+                provider="dashscope",
+                model=str(payload.get("model") or ""),
+                elapsed_ms=int((time.monotonic() - started_at) * 1000),
+                attempts=attempt + 1,
+                success=False,
+            )
+            raise
         except HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
             last_error = RuntimeError(f"Qwen planner HTTP {error.code}: {body[:500]}")
@@ -741,7 +758,12 @@ def _chat_completion(
         except (URLError, TimeoutError, KeyError, ValueError) as error:
             last_error = error
         if attempt + 1 < attempts:
-            time.sleep(0.6 * (2**attempt))
+            backoff = 0.6 * (2**attempt)
+            remaining = remaining_seconds()
+            if remaining is not None:
+                # Sleeping past the deadline wastes the budget the retry needs.
+                backoff = min(backoff, max(0.0, remaining))
+            time.sleep(backoff)
     record_llm_call(
         purpose=purpose,
         provider="dashscope",

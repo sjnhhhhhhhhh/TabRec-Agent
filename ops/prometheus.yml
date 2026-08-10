@@ -1,0 +1,20 @@
+# Local Prometheus scrape config for the TabRec agent backend.
+#
+# Run with:
+#   prometheus --config.file=ops/prometheus.yml
+# then open http://localhost:9090
+#
+# scrape_interval is 15s because the series here are request-driven and slow:
+# a Pro run takes tens of seconds, so scraping faster only adds load without
+# adding resolution.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: tabrec-backend
+    static_configs:
+      - targets: ["127.0.0.1:5002"]
+        labels:
+          env: local

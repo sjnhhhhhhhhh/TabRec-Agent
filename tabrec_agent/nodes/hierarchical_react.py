@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tabrec_agent.deadline import DeadlineExceeded, has_budget_for
 from tabrec_agent.integrations.qwen_planner import (
     _extract_json,
     chat_with_qwen,
@@ -94,6 +95,18 @@ def run_pro_plan_stage(state: AgentState) -> dict[str, Any]:
     if step is None:
         return _stage_failure(state, "The Pro plan has no runnable stage.")
 
+    # A stage needs at least one full model round trip. Starting one we cannot
+    # finish costs a paid call and still ends in a cut-off answer, so stop here
+    # and let the completed stages' facts carry the answer instead. This is a
+    # terminal failure rather than a stage failure on purpose: revising the plan
+    # would spend more budget we have already established does not exist.
+    if not has_budget_for(float(state["config"].planner_timeout_seconds)):
+        return _terminal_failure(
+            state,
+            "Pro plan stopped early: the request wall-clock budget ran out.",
+            plan=plan,
+        )
+
     plan = _mark_in_progress(plan, step.step_id)
     final_stage = _is_final_stage(plan, step.step_id)
     try:
@@ -111,6 +124,8 @@ def run_pro_plan_stage(state: AgentState) -> dict[str, Any]:
             session_snapshot=state.get("react_session_snapshot") or {},
             stage_instruction=_stage_instruction(plan, step, final_stage),
         )
+    except DeadlineExceeded as error:
+        return _terminal_failure(state, f"Pro plan ran out of time: {error}", plan=plan)
     except Exception as error:  # noqa: BLE001
         return _stage_failure(state, f"{type(error).__name__}: {error}", plan=plan)
 

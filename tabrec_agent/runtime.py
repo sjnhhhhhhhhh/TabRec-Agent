@@ -8,9 +8,17 @@ from typing import Any, Literal
 
 from langgraph.checkpoint.memory import InMemorySaver
 
+from tabrec_agent.deadline import DeadlineExceeded, request_deadline
 from tabrec_agent.main_agent import MainAgent
 from tabrec_agent.metrics import collect_request_metrics
-from tabrec_agent.schemas import InputPayload, MainAgentConfig
+from tabrec_agent import prom_metrics
+from tabrec_agent.schemas import (
+    AgentError,
+    ComputeResult,
+    FinalAnswer,
+    InputPayload,
+    MainAgentConfig,
+)
 
 NodeCallback = Callable[
     [str, dict[str, Any], dict[str, Any], int],
@@ -124,8 +132,11 @@ def execute_agent(
         stream = agent.resume(run_thread_id, resume_value)
 
     interrupted = False
+    timed_out = False
 
-    with collect_request_metrics() as metrics:
+    with collect_request_metrics() as metrics, request_deadline(
+        effective_config.request_deadline_seconds
+    ), prom_metrics.track_in_flight():
         try:
             for chunk in stream:
                 if "__interrupt__" in chunk:
@@ -153,9 +164,30 @@ def execute_agent(
                             live_state,
                             int((now - started_at) * 1000),
                         )
+        except DeadlineExceeded:
+            # Degrade rather than 504. By this point the run has already paid for
+            # retrieval and some number of stages, and live_state carries their
+            # output; throwing it away would bill the user for nothing. The graph
+            # cannot be resumed, so this is the one place the partial result is
+            # turned into an answer.
+            timed_out = True
+            _degrade_to_partial_answer(live_state)
         except BaseException as error:
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
             error.performance = metrics.snapshot(elapsed_ms)
+            # A failed run is not resumable, so its checkpoint is dead weight.
+            # This used to re-raise directly, which meant the thread was never
+            # deleted and — because it was never added to PENDING_STARTED_AT —
+            # never became eligible for TTL expiry either. Every backend error
+            # leaked one full AgentState, tables and message history included.
+            _forget_pending(run_thread_id)
+            _expire_pending()
+            prom_metrics.publish_request(
+                error.performance,
+                engine=effective_config.react_engine,
+                outcome="error",
+            )
+            _publish_checkpoint_residency()
             raise
 
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
@@ -165,7 +197,12 @@ def execute_agent(
         performance = _merge_performance(previous_performance, performance)
 
     performance["thread_id"] = run_thread_id
-    performance["status"] = "awaiting_selection" if interrupted else "complete"
+    if interrupted:
+        performance["status"] = "awaiting_selection"
+    elif timed_out:
+        performance["status"] = "deadline_exceeded"
+    else:
+        performance["status"] = "complete"
     if interrupted:
         PENDING_PERFORMANCE[run_thread_id] = performance
         PENDING_REACT_ENGINES[run_thread_id] = effective_config.react_engine
@@ -174,7 +211,99 @@ def execute_agent(
         _forget_pending(run_thread_id)
     _expire_pending()
 
+    prom_metrics.publish_request(
+        performance,
+        engine=effective_config.react_engine,
+        outcome=_metrics_outcome(performance["status"], live_state),
+    )
+    _publish_checkpoint_residency()
+
     return live_state, performance
+
+
+def _metrics_outcome(status: str, live_state: dict[str, Any]) -> str:
+    """Separate "the graph finished" from "the user got an answer".
+
+    A run that gives up — retrieval landed on the wrong sheet, the plan blocked —
+    still terminates normally, so reporting its status verbatim would file it under
+    "complete" and hide the failure mode most worth alerting on. The status field
+    itself is the API contract and stays untouched.
+    """
+
+    if status != "complete":
+        return status
+    answer = live_state.get("final_answer")
+    if answer is None or getattr(answer, "confidence", 0.0) <= 0.0:
+        return "unanswered"
+    return "complete"
+
+
+def _publish_checkpoint_residency() -> None:
+    """Export how many checkpoints the process is holding.
+
+    This is the acceptance signal for the leak fix: the series has to plateau
+    under sustained traffic instead of climbing with request count.
+    """
+
+    storage = getattr(GRAPH_CHECKPOINTER, "storage", None)
+    if storage is not None:
+        prom_metrics.set_checkpoints_resident(len(storage))
+
+
+TIMEOUT_NOTICE = "（本次回答因超出处理时限而提前结束，以下结论基于已完成的分析步骤，可能不完整。）"
+
+
+def _degrade_to_partial_answer(live_state: dict[str, Any]) -> None:
+    """Turn whatever the cut-off run established into a labelled partial answer.
+
+    Deliberately does no model call: the budget is gone, which is why we are here.
+    The Pro plan's ``facts`` are the useful salvage — they are the tool-grounded
+    findings each completed stage reported, so they read as an answer even though
+    nothing synthesized them.
+    """
+
+    live_state["errors"] = [
+        *(live_state.get("errors") or []),
+        AgentError(node="execute_agent", message="request wall-clock budget exhausted"),
+    ]
+
+    existing = live_state.get("final_answer")
+    if existing is not None and getattr(existing, "answer", "").strip():
+        live_state["final_answer"] = existing.model_copy(
+            update={
+                "answer": f"{TIMEOUT_NOTICE}\n\n{existing.answer}",
+                "confidence": min(getattr(existing, "confidence", 0.5), 0.4),
+            }
+        )
+        return
+
+    plan = live_state.get("task_plan")
+    findings = list(getattr(plan, "facts", []) or [])
+    if plan is not None:
+        findings.extend(
+            step.observation
+            for step in plan.steps
+            if step.status == "completed" and step.observation
+        )
+    compute = live_state.get("compute_result")
+    if not findings and compute is not None and getattr(compute, "value", None):
+        findings = [str(compute.value)]
+
+    body = (
+        "\n".join(f"- {finding}" for finding in dict.fromkeys(findings))
+        if findings
+        else "本次请求在完成任何可用分析前即已超时，请缩小问题范围后重试。"
+    )
+    live_state["final_answer"] = FinalAnswer(
+        answer=f"{TIMEOUT_NOTICE}\n\n{body}",
+        confidence=0.3 if findings else 0.0,
+        citations=list(getattr(compute, "cited_cells", []) or []),
+    )
+    if compute is None:
+        live_state["compute_result"] = ComputeResult(
+            success=False,
+            error="request wall-clock budget exhausted",
+        )
 
 
 def _merge_performance(

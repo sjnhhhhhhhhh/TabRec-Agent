@@ -14,6 +14,7 @@ from tabrec_agent.runtime import execute_agent as _execute_agent
 from tabrec_agent.schemas import (
     ConversationMessage,
     ConversationTurnContext,
+    FinalAnswer,
     InputPayload,
 )
 from tabrec_agent.integrations.qwen_planner import _load_env_files
@@ -68,6 +69,13 @@ class TabRecHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
+        if path == "/metrics":
+            # Served on the application port rather than prometheus_client's own
+            # start_http_server, so there is one port to expose and one place
+            # where auth can later be applied.
+            self._send_metrics()
+            return
+
         if path == "/api/health":
             try:
                 from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
@@ -361,6 +369,22 @@ class TabRecHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
+    def _send_metrics(self) -> None:
+        from tabrec_agent import prom_metrics
+        from tabrec_agent.integrations import mimo_rag
+
+        # Gauges that describe live occupancy have to be sampled at scrape time;
+        # nothing else in the process has a reason to touch them.
+        prom_metrics.set_retriever_slots_in_use(mimo_rag.retriever_slots_in_use())
+        prom_metrics.set_ingestion_jobs(KNOWLEDGE_BASE.job_status_counts())
+
+        body, content_type = prom_metrics.render()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=_json_default).encode("utf-8")
         self.send_response(status)
@@ -636,7 +660,15 @@ def _state_to_response(
     performance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     route = state.get("task_route")
-    final_answer = state["final_answer"]
+    # The graph is supposed to always terminate through a node that writes an
+    # answer, but indexing this directly turned any gap into KeyError, which the
+    # frontend rendered to the user as "接口暂不可用：'final_answer'". A serving
+    # layer should not fail because a state key is absent.
+    final_answer = state.get("final_answer") or FinalAnswer(
+        answer="没能得出可靠结论，请补充字段、口径或时间范围后重试。",
+        confidence=0.0,
+        warnings=["missing_final_answer"],
+    )
     result = state.get("compute_result")
     table = _selected_table_from_state(state)
     react_engine = getattr(state.get("config"), "react_engine", "legacy")

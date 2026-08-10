@@ -4,11 +4,16 @@ import json
 import os
 import re
 import sys
+import threading
 from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
+
+from tabrec_agent.deadline import remaining_seconds
 
 from tabrec_agent.integrations.header_parser import (
     assess_header_parse,
@@ -27,6 +32,70 @@ class RAGSearchResult:
     hits: list[RetrievalHit]
     cards: list[TableCard]
     tables: list[TableIR]
+
+
+class RetrieverCapacityExceeded(RuntimeError):
+    """Every retriever slot is occupied by a call that has not come back."""
+
+
+# The retriever runs inside the algorithm team's package and talks to their cloud
+# BGE-M3 and reranker, so we cannot pass a socket timeout down into it. The only
+# ceiling we own is on this side: run it on a bounded pool and stop waiting.
+#
+# A call we stop waiting for is not cancelled — Python cannot interrupt a blocked
+# socket read in another thread. So the slot is released by a done-callback, when
+# the work actually finishes, not when we give up on it. That makes the semaphore
+# an honest count of occupied threads: a hung upstream fills the pool and every
+# later request sheds to the lexical index instead of piling up more threads.
+_RETRIEVER_SLOTS = max(1, int(os.environ.get("TABREC_RETRIEVER_SLOTS", "4")))
+_retriever_pool = ThreadPoolExecutor(
+    max_workers=_RETRIEVER_SLOTS,
+    thread_name_prefix="tabrec-retriever",
+)
+_retriever_slots = threading.Semaphore(_RETRIEVER_SLOTS)
+# table_rag is imported by mutating sys.path, which is process-global. Two threads
+# doing insert/remove concurrently can drop each other's entry and fail the import.
+_SYS_PATH_LOCK = threading.Lock()
+DEFAULT_RETRIEVER_TIMEOUT_SECONDS = 25.0
+
+
+def _resolve_retriever_timeout(explicit: float | None) -> float:
+    nominal = (
+        explicit
+        if explicit is not None
+        else float(
+            os.environ.get(
+                "TABREC_RETRIEVER_TIMEOUT",
+                DEFAULT_RETRIEVER_TIMEOUT_SECONDS,
+            )
+        )
+    )
+    # Retrieval is the first expensive thing a request does, so it must not be
+    # allowed to consume a budget the rest of the run still needs.
+    remaining = remaining_seconds()
+    if remaining is None:
+        return nominal
+    return max(0.0, min(nominal, remaining))
+
+
+def retriever_slots_in_use() -> int:
+    """Occupied slots, sampled for the /metrics scrape.
+
+    At the ceiling every new request sheds to the lexical index, so this gauge
+    sitting at _RETRIEVER_SLOTS is the signal that the cloud retriever is hung.
+    """
+
+    return _RETRIEVER_SLOTS - _retriever_slots._value  # noqa: SLF001
+
+
+def _with_retriever_timeout(call: Callable[[], Any], *, timeout_seconds: float) -> Any:
+    if not _retriever_slots.acquire(blocking=False):
+        raise RetrieverCapacityExceeded(
+            f"all {_RETRIEVER_SLOTS} retriever slots are occupied"
+        )
+    future = _retriever_pool.submit(call)
+    future.add_done_callback(lambda _: _retriever_slots.release())
+    return future.result(timeout=timeout_seconds)
 
 
 class MiMoRAGAdapter:
@@ -55,14 +124,27 @@ class MiMoRAGAdapter:
     def available(self) -> bool:
         return (self.index_dir / "chunks.json").exists()
 
-    def search(self, query: str, top_k: int = 3) -> RAGSearchResult:
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> RAGSearchResult:
         mode = os.environ.get("TABREC_RAG_MODE", "hybrid").lower()
         if mode in {"hybrid", "full", "mimo"}:
             try:
-                result = self._search_full_retriever(query, top_k=top_k)
+                result = _with_retriever_timeout(
+                    lambda: self._search_full_retriever(query, top_k=top_k),
+                    timeout_seconds=_resolve_retriever_timeout(timeout_seconds),
+                )
                 if result.hits:
                     return result
             except Exception:
+                # In hybrid mode a slow or unreachable cloud retriever degrades to
+                # the local lexical index rather than failing the request. That
+                # fallback predates the timeout; the timeout just gives it a way
+                # to trigger on a hang instead of only on an exception.
                 if mode in {"full", "mimo"}:
                     raise
         return self._search_lexical(query, top_k=top_k)
@@ -171,15 +253,16 @@ class MiMoRAGAdapter:
         return RAGSearchResult(hits=hits, cards=cards, tables=tables)
 
     def _search_full_retriever(self, query: str, top_k: int = 3) -> RAGSearchResult:
-        sys.path.insert(0, str(self.root))
-        try:
-            from table_rag.cli import load_config
-            from table_rag.retriever import TableRetriever
-        finally:
+        with _SYS_PATH_LOCK:
+            sys.path.insert(0, str(self.root))
             try:
-                sys.path.remove(str(self.root))
-            except ValueError:
-                pass
+                from table_rag.cli import load_config
+                from table_rag.retriever import TableRetriever
+            finally:
+                try:
+                    sys.path.remove(str(self.root))
+                except ValueError:
+                    pass
 
         config = load_config(str(self.root / "configs" / "default.yaml"), self.root)
         config.top_workbooks = top_k
@@ -518,8 +601,17 @@ class MiMoRAGAdapter:
         )
 
 
-def search_mimo_rag(query: str, top_k: int = 3) -> RAGSearchResult:
-    return MiMoRAGAdapter().search(query, top_k=top_k)
+def search_mimo_rag(
+    query: str,
+    top_k: int = 3,
+    *,
+    timeout_seconds: float | None = None,
+) -> RAGSearchResult:
+    return MiMoRAGAdapter().search(
+        query,
+        top_k=top_k,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def _matching_workbook_chunks(

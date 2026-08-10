@@ -12,3 +12,7 @@ build/
 *.egg-info/
 benchmark/results/
 .tabrec_cache/
+# Local monitoring stack state. The configs in ops/ are versioned; the TSDB and
+# Grafana's sqlite database are machine-local and large.
+ops/.prometheus-data/
+ops/.grafana-data/

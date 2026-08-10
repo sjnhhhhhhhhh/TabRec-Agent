@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from openpyxl import load_workbook
 
+from tabrec_agent import prom_metrics
 from tabrec_agent.integrations.mimo_rag import DEFAULT_MIMO_ROOT
 
 
@@ -67,6 +68,7 @@ class KnowledgeBaseService:
         ) * 1024 * 1024
         self._index_builder = index_builder or self._build_staging_index
         self._jobs: dict[str, IngestionJob] = {}
+        self._job_events: dict[str, threading.Event] = {}
         self._jobs_lock = threading.RLock()
         self._ingestion_lock = threading.Lock()
         self._chunk_count_cache: tuple[int, int] | None = None
@@ -108,6 +110,10 @@ class KnowledgeBaseService:
         replace: bool = False,
     ) -> dict[str, Any]:
         if not self._ingestion_lock.acquire(blocking=False):
+            # Index rebuilds are serialized to one at a time, so a second
+            # submission is shed rather than queued. Counting the refusals is how
+            # we tell "nobody uploads" from "everybody is being turned away".
+            prom_metrics.record_ingestion_rejected("ingestion_busy")
             raise KnowledgeBaseConflict("已有入库或重建任务正在运行，请等待完成后再试。")
 
         temp_path: Path | None = None
@@ -173,6 +179,10 @@ class KnowledgeBaseService:
 
     def submit_reindex(self) -> dict[str, Any]:
         if not self._ingestion_lock.acquire(blocking=False):
+            # Index rebuilds are serialized to one at a time, so a second
+            # submission is shed rather than queued. Counting the refusals is how
+            # we tell "nobody uploads" from "everybody is being turned away".
+            prom_metrics.record_ingestion_rejected("ingestion_busy")
             raise KnowledgeBaseConflict("已有入库或重建任务正在运行，请等待完成后再试。")
         try:
             job = IngestionJob(
@@ -190,12 +200,21 @@ class KnowledgeBaseService:
             raise
 
     def wait_for_job(self, job_id: str, timeout: float = 10.0) -> dict[str, Any] | None:
-        deadline = datetime.now().timestamp() + timeout
-        while datetime.now().timestamp() < deadline:
-            current = self.job(job_id)
-            if current is None or current["status"] not in {"queued", "running"}:
-                return current
-            threading.Event().wait(0.02)
+        """Block until the job reaches a terminal status, or the timeout expires.
+
+        This used to spin at 20ms, allocating a fresh Event (and its lock) on every
+        iteration purely to sleep — 500 throwaway objects per ten-second wait, and
+        up to 20ms of latency added to a job that had already finished. The worker
+        now signals a single Event per job, so this returns the moment the job is
+        done and costs nothing while waiting.
+        """
+
+        with self._jobs_lock:
+            event = self._job_events.get(job_id)
+            if event is None:
+                # Either unknown or already evicted from the bounded job table.
+                return self.job(job_id)
+        event.wait(timeout)
         return self.job(job_id)
 
     def _start_worker(
@@ -396,14 +415,42 @@ class KnowledgeBaseService:
     def _store_job(self, job: IngestionJob) -> None:
         with self._jobs_lock:
             self._jobs[job.job_id] = job
+            self._job_events[job.job_id] = threading.Event()
             while len(self._jobs) > 20:
-                self._jobs.pop(next(iter(self._jobs)))
+                evicted = next(iter(self._jobs))
+                self._jobs.pop(evicted)
+                # Release any waiter on an evicted job rather than making it sit
+                # out the full timeout for a job that no longer exists.
+                stale = self._job_events.pop(evicted, None)
+                if stale is not None:
+                    stale.set()
 
     def _update_job(self, job_id: str, **updates: Any) -> None:
         with self._jobs_lock:
-            job = self._jobs[job_id]
+            job = self._jobs.get(job_id)
+            if job is None:
+                # Evicted mid-run by the 20-job cap. Losing the status update is
+                # acceptable; raising KeyError inside the worker thread was not.
+                return
             for key, value in updates.items():
                 setattr(job, key, value)
+            if job.status not in {"queued", "running"}:
+                event = self._job_events.get(job_id)
+                if event is not None:
+                    event.set()
+
+    def job_status_counts(self) -> dict[str, int]:
+        """Job counts by status, sampled for the /metrics scrape.
+
+        ``queued`` or ``running`` staying pinned above zero is the signal that a
+        worker died without reaching a terminal status.
+        """
+
+        counts = {"queued": 0, "running": 0, "succeeded": 0, "failed": 0}
+        with self._jobs_lock:
+            for job in self._jobs.values():
+                counts[job.status] = counts.get(job.status, 0) + 1
+        return counts
 
 
 def _now_iso() -> str:

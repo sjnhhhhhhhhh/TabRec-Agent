@@ -166,22 +166,41 @@ def route_after_output_review(state: AgentState) -> str:
     return "repair"
 
 
+def _out_of_retries(state: AgentState) -> str:
+    """Where a ReAct run goes once it has stopped being worth retrying.
+
+    answer_agent only *rewrites* an existing draft — given no final_answer it
+    returns an empty update — and review_output has nothing to review either, so
+    a run that never produced an answer used to reach END with no final_answer at
+    all and the backend raised KeyError('final_answer'). synthesize is the node
+    that turns a failed run into a user-facing explanation, which is how the
+    legacy graph has always terminated; the Pro graph reached it only from the
+    no-hits branch. Route there whenever there is no answer to hand onward.
+    """
+
+    return "review" if state.get("final_answer") is not None else "give_up"
+
+
 def route_after_langchain_verification(state: AgentState) -> str:
     verification = state.get("verification")
     if verification is None or verification.passed:
-        return "review"
+        return _out_of_retries(state)
     config = state.get("config") or MainAgentConfig()
     if config.pro_hierarchical_plan_enabled:
         if state.get("pro_execution_mode") == "direct":
-            return "retry_direct" if state.get("react_step", 0) <= config.max_retries else "review"
+            if state.get("react_step", 0) <= config.max_retries:
+                return "retry_direct"
+            return _out_of_retries(state)
         plan = state.get("task_plan")
         if plan is None or plan.status == "blocked":
-            return "review"
+            return _out_of_retries(state)
         repairs = state.get("retry_count", {}).get("pro_output_repair", 0)
-        return "retry_plan" if repairs < config.max_retries else "review"
+        if repairs < config.max_retries:
+            return "retry_plan"
+        return _out_of_retries(state)
     if state.get("react_step", 0) <= config.max_retries:
         return "retry"
-    return "review"
+    return _out_of_retries(state)
 
 
 def route_after_langchain_review(state: AgentState) -> str:
@@ -378,6 +397,11 @@ def build_langchain_react_graph(checkpointer=None):
             # and only then is it reviewed. Skipping this was letting tool names
             # reach the user.
             "review": "answer_agent",
+            # A run that produced no answer at all — the plan blocked, or the
+            # retrieved tables could not answer the question. synthesize states
+            # that in the user's language instead of letting the run end with an
+            # empty state.
+            "give_up": "synthesize",
             "retry_plan": "prepare_pro_plan_retry",
             "retry_direct": "prepare_langchain_retry",
         },
@@ -395,7 +419,8 @@ def build_langchain_react_graph(checkpointer=None):
             "retry_direct": "prepare_langchain_retry",
         },
     )
-    # Only reachable from the no-hits branch, which has no answer to rewrite.
+    # Reached by the no-hits branch and by a run that gave up. Neither has an
+    # answer worth paying answer_agent to rewrite, so this ends the run.
     graph.add_edge("synthesize", END)
     return graph.compile(checkpointer=checkpointer)
 

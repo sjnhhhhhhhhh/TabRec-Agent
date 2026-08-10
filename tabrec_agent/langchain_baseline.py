@@ -13,6 +13,7 @@ from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessa
 from langchain.tools import tool
 from langchain_openai import ChatOpenAI
 
+from tabrec_agent.deadline import bounded_timeout
 from tabrec_agent.integrations.mimo_rag import MiMoRAGAdapter
 from tabrec_agent.integrations.qwen_planner import DEFAULT_BASE_URL, _load_env_files
 from tabrec_agent.analysis_tools import analyze_relationship, build_summary_evidence
@@ -950,7 +951,11 @@ def _build_model(
         api_key=api_key,
         base_url=os.environ.get("DASHSCOPE_BASE_URL", DEFAULT_BASE_URL),
         temperature=0,
-        timeout=config.planner_timeout_seconds,
+        # One model object serves a whole inner ReAct loop, so this is the budget
+        # as of loop construction rather than a live value. Callers that run many
+        # loops per request (the Pro plan stages) rebuild the model each stage,
+        # which is where the budget actually gets re-read.
+        timeout=bounded_timeout(float(config.planner_timeout_seconds)),
         max_retries=config.planner_max_retries,
     )
 
