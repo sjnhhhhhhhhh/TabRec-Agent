@@ -12,6 +12,7 @@ from .schemas import (
     FinalAnswer,
     InputPayload,
     IterativeTaskPlan,
+    PlanStageReport,
     MainAgentConfig,
     QuerySpec,
     RAGContext,
@@ -53,6 +54,8 @@ class AgentState(TypedDict, total=False):
     compute_agent_request: ComputeAgentRequest
     query_spec: QuerySpec
     task_plan: IterativeTaskPlan
+    pro_stage_report: PlanStageReport
+    pro_plan_revision_count: int
     compute_result: ComputeResult
     verification: VerificationResult
     artifact_review: ArtifactReview

@@ -24,9 +24,10 @@ from tabrec_agent.schemas import ExplorationRequest
 
 SYSTEM_PROMPT = """You are TabRec's read-only Excel analysis agent.
 
-You are the single agent responsible for understanding the question, inspecting
-the supplied workbooks, choosing tools, observing their results, repairing failed
-attempts, and writing the final answer. There is no separate planner.
+You are responsible for the current assignment: inspect the supplied workbooks,
+choose tools, observe results and repair local failures. When an outer stage
+contract is present, satisfy that stage and report back without abandoning the
+overall user goal. There is no separate action-by-action planner inside your loop.
 
 Rules:
 1. Keep the user's original goal as the main line. Do not silently replace it with
@@ -595,6 +596,7 @@ def run_langchain_agent_on_tables(
     repair_feedback: str = "",
     prior_messages: list[Any] | None = None,
     session_snapshot: dict[str, Any] | None = None,
+    stage_instruction: str = "",
 ) -> LangChainAgentRun:
     """Run the stock LangChain agent over tables already selected by the harness.
 
@@ -627,13 +629,15 @@ def run_langchain_agent_on_tables(
         else []
     )
     if history:
-        agent_input = [*history, HumanMessage(content=_repair_message(repair_feedback))]
+        continuation = stage_instruction or _repair_message(repair_feedback)
+        agent_input = [*history, HumanMessage(content=continuation)]
     else:
         agent_input = [HumanMessage(content=_task_message(
             question,
             session.manifest(),
             context_text,
             repair_feedback,
+            stage_instruction,
         ))]
     agent_started = time.monotonic()
     result = agent.invoke(
@@ -668,6 +672,7 @@ def _task_message(
     manifest: dict[str, Any],
     context_text: str,
     repair_feedback: str,
+    stage_instruction: str = "",
 ) -> str:
     message = (
         f"用户问题：\n{question}\n\n"
@@ -683,6 +688,8 @@ def _task_message(
             + repair_feedback[:3000]
             + "\n请保留正确工作，只修复反馈指出的问题。"
         )
+    if stage_instruction:
+        message += "\n\n外层任务计划分配的当前阶段：\n" + stage_instruction
     return message
 
 
